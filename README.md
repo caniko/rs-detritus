@@ -8,10 +8,10 @@
 
 detritus is a lightweight crash and log receiver for small Rust projects.
 
-The v1 receiver exposes these endpoints:
+The v1 endpoints:
 
-- `/v1/logs` via OTLP/gRPC by implementing `opentelemetry.proto.collector.logs.v1.LogsService.Export`.
-- `/v1/crashes` via HTTP/2 multipart upload with JSON metadata and a binary crash artifact.
+- `/v1/logs`: OTLP/gRPC via `opentelemetry.proto.collector.logs.v1.LogsService.Export`.
+- `/v1/crashes`: HTTP/2 multipart upload with JSON metadata and a binary crash artifact.
 - `POST /v1/admin/purge-source` deletes one installation's data with a
   [scoped, purge-enabled bearer token](docs/src/deployment/operations.md#purging-a-source).
 
@@ -23,9 +23,9 @@ The v1 receiver exposes these endpoints:
 
 ## Install
 
-Every release publishes prebuilt `detritusd` archives (static musl for
-x86_64/aarch64 Linux, native for Apple Silicon macOS) next to the crates.io
-packages, so `cargo binstall` can install the binary without compiling:
+Every release ships `detritusd` archives alongside crates.io packages: static
+musl for x86_64/aarch64 Linux and native for Apple Silicon macOS. Use
+`cargo binstall` to skip compilation:
 
 ```sh
 cargo binstall detritus-server   # prebuilt archive from the matching release
@@ -42,42 +42,42 @@ cargo install detritus-server    # build from crates.io
 ## CI
 
 - [CI status](https://github.com/caniko/rs-detritus/actions/workflows/ci.yaml)
-- On every branch push and PR, aggregate CI checks formatting, the Nix flake,
+- Every branch push and PR runs aggregate CI: formatting, Nix flake checks,
   all-feature and no-default-feature tests/Clippy, warning-free docs, Rust 1.88
-  compatibility, dependency policy, and per-crate coverage. The dedicated
-  Coverage workflow also checks isolated features and uploads HTML/JSON reports.
-- Signed tags `X.Y.Z` trigger dependency-ordered publication to crates.io using
-  the `CRATES_IO_API_TOKEN` GitHub Actions secret. Each archive is verified and
-  dry-run checked before upload.
+  compatibility, dependency policy, and per-crate coverage. Coverage also
+  checks isolated features and uploads HTML/JSON reports.
+- Signed `X.Y.Z` tags publish to crates.io in dependency order using the
+  `CRATES_IO_API_TOKEN` GitHub Actions secret. CI verifies and dry-runs each
+  archive before upload.
 - Release procedure: [RELEASING.md](RELEASING.md)
 
 ## Testing and coverage
 
-Run the complete suite, including doctests, with:
+Run all tests, including doctests:
 
 ```sh
 nix develop -c cargo test --workspace --all-features --locked -j 4
 ```
 
-The dedicated [coverage workflow](.github/workflows/coverage.yaml) enforces at
-least **90% line coverage independently for each crate**. Run the same gate locally:
+The [coverage workflow](.github/workflows/coverage.yaml) requires **90% line coverage**
+or more per crate. Run the same gate locally:
 
 ```sh
 nix develop -c bash scripts/coverage.sh
 ```
 
-JSON reports are written to `target/coverage/<crate>.json`; browsable reports are
-at `target/coverage/<crate>/html/index.html`. The gate measures handwritten
-production code, including `detritusd`. Generated protobuf bindings, build
-scripts, examples, and test code are excluded. Inline unit-test functions use
-`#[cfg_attr(coverage_nightly, coverage(off))]`; new test modules belong in
-`src/<module>/tests.rs` or `tests/` so they stay outside the coverage denominator.
-The script starts with a clean coverage build to avoid stale instrumentation.
+Reports: `target/coverage/<crate>.json` (JSON) and
+`target/coverage/<crate>/html/index.html` (HTML). Coverage includes handwritten
+production code (`detritusd` too), not generated protobuf bindings, build
+scripts, examples, or tests. Mark inline unit-test functions with
+`#[cfg_attr(coverage_nightly, coverage(off))]` and put new test modules in
+`src/<module>/tests.rs` or `tests/` to keep them out of coverage. The script
+starts with a clean coverage build to avoid stale instrumentation.
 
 Tests cover offline replay and upload failures, panic artifacts, native Linux
 minidumps in subprocesses, authentication against legacy Argon2 hashes, malformed
 multipart requests, schema validation, concurrent deduplication, rate limits,
-retention, and server startup/shutdown. Isolated feature checks run in CI:
+retention, and server startup/shutdown. CI checks isolated features:
 
 ```sh
 nix develop -c cargo test -p detritus-client --no-default-features --locked -j 4
