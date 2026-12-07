@@ -7,7 +7,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::{fs, sync::Mutex, task::JoinHandle};
+use tokio::{
+    fs,
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 
 use crate::{
     metrics::{JanitorMetricStats, Metrics},
@@ -53,29 +57,58 @@ pub(crate) fn spawn_janitor(
     config: RetentionConfig,
     metrics: Metrics,
     maintenance: Arc<Mutex<()>>,
+    shutdown_rx: watch::Receiver<bool>,
+    root_lock: Arc<std::fs::File>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(config.janitor_interval);
-        loop {
-            interval.tick().await;
-            let started = Instant::now();
-            let mut stats = JanitorStats::default();
-            let result = {
-                let _guard = maintenance.lock().await;
-                run_cycle(&storage, config, &mut stats).await
-            };
-            let label = if result.is_ok() { "ok" } else { "error" };
-            metrics.observe_janitor(label, started.elapsed(), &stats.as_metrics());
-            match result {
-                Ok(()) => tracing::info!(?stats, "retention janitor cycle complete"),
-                // Already reported with its path while collecting references.
-                Err(JanitorError::CorruptIndex { .. }) => {}
-                Err(error) => {
-                    tracing::error!(%error, "retention janitor cycle failed");
+    tokio::spawn(janitor_loop(
+        storage,
+        config,
+        metrics,
+        maintenance,
+        shutdown_rx,
+        root_lock,
+        SyncIndexDirectory,
+    ))
+}
+
+async fn janitor_loop(
+    storage: StoragePaths,
+    config: RetentionConfig,
+    metrics: Metrics,
+    maintenance: Arc<Mutex<()>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    _root_lock: Arc<std::fs::File>,
+    sync: impl DirectorySync,
+) {
+    let mut interval = tokio::time::interval(config.janitor_interval);
+    while !*shutdown_rx.borrow() {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() {
+                    break;
                 }
+                continue;
+            }
+            _ = interval.tick() => {}
+        }
+        let started = Instant::now();
+        let mut stats = JanitorStats::default();
+        let result = {
+            let _guard = maintenance.lock().await;
+            sweep_once(&storage, config, &mut stats, &sync).await
+        };
+        let label = if result.is_ok() { "ok" } else { "error" };
+        metrics.observe_janitor(label, started.elapsed(), &stats.as_metrics());
+        match result {
+            Ok(()) => tracing::info!(?stats, "retention janitor cycle complete"),
+            // Already reported with its path while collecting references.
+            Err(JanitorError::CorruptIndex { .. }) => {}
+            Err(error) => {
+                tracing::error!(%error, "retention janitor cycle failed");
             }
         }
-    })
+    }
 }
 
 /// Runs one retention pass over the storage tree.
@@ -84,16 +117,8 @@ pub async fn run_janitor_cycle(
     config: RetentionConfig,
 ) -> Result<JanitorStats, JanitorError> {
     let mut stats = JanitorStats::default();
-    run_cycle(storage, config, &mut stats).await?;
+    sweep_once(storage, config, &mut stats, &SyncIndexDirectory).await?;
     Ok(stats)
-}
-
-async fn run_cycle(
-    storage: &StoragePaths,
-    config: RetentionConfig,
-    stats: &mut JanitorStats,
-) -> Result<(), JanitorError> {
-    sweep_once(storage, config, stats, &SyncIndexDirectory).await
 }
 
 async fn sweep_once(
@@ -376,6 +401,73 @@ pub enum JanitorError {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    struct PauseIndexSync {
+        parent: PathBuf,
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl DirectorySync for Arc<PauseIndexSync> {
+        async fn sync(&self, dir: &Path) -> io::Result<()> {
+            if dir == self.parent {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            sync_directory(dir).await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_root_locked_until_in_progress_janitor_cycle_finishes() {
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = StoragePaths::new(root.path().to_path_buf());
+            storage.prepare().await.unwrap();
+            let root_lock = Arc::new(storage.lock_exclusive().unwrap());
+            let blob = storage.blob_path(&"ab".repeat(32));
+            fs::create_dir_all(blob.parent().unwrap()).await.unwrap();
+            fs::write(&blob, b"unreferenced").await.unwrap();
+            let index_root = storage.indexes_dir();
+            let pause = Arc::new(PauseIndexSync {
+                parent: index_root,
+                started: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+            });
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let janitor = tokio::spawn(janitor_loop(
+                storage.clone(),
+                RetentionConfig::default(),
+                Metrics::new().unwrap(),
+                Arc::default(),
+                shutdown_rx,
+                root_lock.clone(),
+                pause.clone(),
+            ));
+            let deadline = Duration::from_secs(2);
+            tokio::time::timeout(deadline, pause.started.notified())
+                .await
+                .unwrap();
+            if !cancel {
+                shutdown_tx.send(true).unwrap();
+            }
+            drop(shutdown_tx);
+            drop(root_lock);
+            assert_eq!(
+                storage.lock_exclusive().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(blob.exists());
+
+            pause.resume.notify_one();
+            tokio::time::timeout(deadline, janitor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!blob.exists(), "in-progress sweep must finish on shutdown");
+            storage.lock_exclusive().unwrap();
+        }
+    }
 
     struct FailAfterUnlink<'a> {
         parent: &'a Path,

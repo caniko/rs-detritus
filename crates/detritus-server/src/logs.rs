@@ -139,31 +139,19 @@ impl LogsHandler {
             batch.push((source, resource_logs));
         }
 
-        // Validate every source and enqueue under the same lock as purge.
-        let _guard = self.maintenance.lock().await;
-        let mut checked_sources = HashSet::new();
+        let checked_sources: HashSet<_> = batch.iter().map(|(source, _)| source).collect();
+        self.check_purge_fences(&checked_sources).await?;
         for (source, _) in &batch {
-            if !checked_sources.insert(source) {
-                continue;
-            }
-            let purged = self
-                .writers
-                .storage
-                .is_source_purged(&source.project, &source.source_id)
-                .await
-                .map_err(|error| {
-                    tracing::error!(%error, ?source, "failed to check source purge fence");
-                    Status::internal("failed to check source purge fence")
-                })?;
-            if purged {
-                return Err(Status::failed_precondition("source has been purged"));
-            }
-        }
-        for (source, resource_logs) in batch {
             self.rate_limiter
-                .check_logs(&token, &source)
+                .check_logs(&token, source)
                 .await
                 .map_err(|_| Status::resource_exhausted("log rate limit exceeded"))?;
+        }
+
+        // A purge may have marked a source while this batch waited for the lock.
+        let _guard = self.maintenance.lock().await;
+        self.check_purge_fences(&checked_sources).await?;
+        for (source, resource_logs) in batch {
             let sender = self.writers.sender_for(source.clone()).await?;
             for scope_logs in resource_logs.scope_logs {
                 for record in scope_logs.log_records {
@@ -181,6 +169,24 @@ impl LogsHandler {
         Ok(Response::new(ExportLogsServiceResponse {
             partial_success: None,
         }))
+    }
+
+    async fn check_purge_fences(&self, sources: &HashSet<&SourceKey>) -> Result<(), Status> {
+        for source in sources {
+            let purged = self
+                .writers
+                .storage
+                .is_source_purged(&source.project, &source.source_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, ?source, "failed to check source purge fence");
+                    Status::internal("failed to check source purge fence")
+                })?;
+            if purged {
+                return Err(Status::failed_precondition("source has been purged"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -219,13 +225,15 @@ fn validate_protocol_metadata(metadata: &tonic::metadata::MetadataMap) -> Result
 pub(crate) struct LogWriterPool {
     inner: Arc<Mutex<HashMap<SourceKey, WriterHandle>>>,
     storage: StoragePaths,
+    root_lock: Arc<std::fs::File>,
 }
 
 impl LogWriterPool {
-    pub(crate) fn new(storage: StoragePaths) -> Self {
+    pub(crate) fn new(storage: StoragePaths, root_lock: Arc<std::fs::File>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             storage,
+            root_lock,
         }
     }
 
@@ -236,7 +244,12 @@ impl LogWriterPool {
         }
 
         let (sender, receiver) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
-        let join = tokio::spawn(writer_loop(self.storage.clone(), source.clone(), receiver));
+        let join = tokio::spawn(writer_loop(
+            self.storage.clone(),
+            source.clone(),
+            receiver,
+            self.root_lock.clone(),
+        ));
         writers.insert(
             source,
             WriterHandle {
@@ -284,6 +297,7 @@ async fn writer_loop(
     storage: StoragePaths,
     source: SourceKey,
     mut receiver: mpsc::Receiver<Value>,
+    _root_lock: Arc<std::fs::File>,
 ) {
     let mut current_date = None;
     let mut file = None;

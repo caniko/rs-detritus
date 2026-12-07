@@ -9,7 +9,10 @@ use axum::{
     routing::{get, post},
 };
 use detritus_protocol::otlp::logs::LogsServiceServer;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+};
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
@@ -78,6 +81,7 @@ pub(crate) struct AppState {
     pub(crate) schema_registry: SchemaRegistry,
     pub(crate) writers: LogWriterPool,
     pub(crate) maintenance: Arc<Mutex<()>>,
+    pub(crate) root_lock: Arc<std::fs::File>,
 }
 
 /// Runs a Detritus server until the process receives Ctrl-C or, on Unix, SIGTERM.
@@ -130,23 +134,32 @@ pub async fn serve_with_shutdown(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServerError> {
     let storage = StoragePaths::new(config.data_dir);
-    storage.prepare().await?;
-    let _root_lock = storage.lock_exclusive().map_err(StorageError::from)?;
-    storage
-        .verify_case_sensitive()
-        .await
-        .map_err(StorageError::from)?;
+    storage.ensure_root_dir().await?;
+    let root_lock = Arc::new(storage.lock_exclusive().map_err(StorageError::from)?);
+    // Keep ownership even if startup is cancelled while blocking I/O is running.
+    let (setup_storage, setup_lock) = (storage.clone(), root_lock.clone());
+    tokio::task::spawn_blocking(move || {
+        let _root_lock = setup_lock;
+        setup_storage.prepare_subdirs()?;
+        setup_storage.verify_case_sensitive()
+    })
+    .await
+    .map_err(|error| StorageError::from(std::io::Error::other(error)))?
+    .map_err(StorageError::from)?;
     let metrics = Metrics::new()?;
     let rate_limiter = RateLimiter::new(config.rate_limit);
-    let writers = LogWriterPool::new(storage.clone());
+    let writers = LogWriterPool::new(storage.clone(), root_lock.clone());
     // ponytail: one storage lock delays publication during a full sweep;
     // use finer-grained locking and reference tracking if sweeps get slow.
     let maintenance = Arc::new(Mutex::new(()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let janitor = spawn_janitor(
         storage.clone(),
         config.retention,
         metrics.clone(),
         maintenance.clone(),
+        shutdown_rx,
+        root_lock.clone(),
     );
     let app = app(
         AppState {
@@ -157,6 +170,7 @@ pub async fn serve_with_shutdown(
             schema_registry: config.schema_registry,
             writers: writers.clone(),
             maintenance: maintenance.clone(),
+            root_lock,
         },
         config.token_store,
     );
@@ -166,7 +180,8 @@ pub async fn serve_with_shutdown(
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await;
-    janitor.abort();
+    let _ = shutdown_tx.send(true);
+    let _ = janitor.await;
     let _guard = maintenance.lock().await;
     writers.shutdown().await;
     result?;

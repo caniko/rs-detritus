@@ -2,63 +2,17 @@ use super::*;
 
 #[tokio::test]
 async fn successive_scans_reuse_one_http1_connection_with_streamed_responses() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let root = tempfile::tempdir().unwrap();
     let entry = root.path().join("pending/first");
     fs::create_dir_all(&entry).unwrap();
-    let metadata = CrashMetadata::new(
-        detritus_protocol::SourceId {
-            project: "tests".into(),
-            platform: "linux".into(),
-            version: "1".into(),
-            install_id: uuid::Uuid::nil(),
-        },
-        chrono::Utc::now(),
-        detritus_protocol::CrashKind::PanicTarball,
-        detritus_protocol::BuildInfo {
-            git_sha: "test".into(),
-            profile: "test".into(),
-            target_triple: "test".into(),
-        },
-        serde_json::json!({}),
-    );
-    let encoded = serde_json::to_vec(&metadata).unwrap();
+    let encoded = test_metadata_json();
     fs::write(entry.join("metadata.json"), &encoded).unwrap();
     fs::write(entry.join("dump.bin"), b"dump").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
         .unwrap();
-    let server = tokio::spawn(async move {
-        // A second TCP connection is deliberately never accepted.
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(socket);
-        for _ in 0..2 {
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((key, value)) = line.split_once(':')
-                    && key.eq_ignore_ascii_case("content-length")
-                {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            reader.read_exact(&mut body).await.unwrap();
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 8\r\n\r\n")
-                .await
-                .unwrap();
-            // Deliver the body after headers to ensure the client must drain it.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            reader.get_mut().write_all(b"accepted").await.unwrap();
-        }
-    });
+    let server = serve_uploads(listener, ["201 Created"; 2]);
     crate::install_default_crypto_provider();
     let client = reqwest::Client::builder()
         .http1_only()
@@ -84,6 +38,121 @@ async fn successive_scans_reuse_one_http1_connection_with_streamed_responses() {
     );
     server.await.unwrap();
     assert_eq!(pending_entries(&root.path().join("sent")).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_endpoint_discards_fenced_crash_and_ships_next_entry() {
+    assert_fenced_entry_is_discarded(false).await;
+}
+
+#[tokio::test]
+async fn stored_config_discards_fenced_crash_and_ships_next_entry() {
+    assert_fenced_entry_is_discarded(true).await;
+}
+
+async fn assert_fenced_entry_is_discarded(stored_config: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let metadata = test_metadata_json();
+    for name in ["01-fenced", "02-live"] {
+        let entry = root.path().join("pending").join(name);
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("metadata.json"), &metadata).unwrap();
+        fs::write(entry.join("dump.bin"), name).unwrap();
+        if stored_config {
+            let config = StoredUploadConfig {
+                endpoint: endpoint.to_string(),
+                sent_retention_days: 7,
+            };
+            fs::write(
+                entry.join("sdk-config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    let server = serve_uploads(listener, ["410 Gone", "201 Created"]);
+    let token = SecretString::from("token");
+    let shipped = tokio::time::timeout(Duration::from_secs(5), async {
+        if stored_config {
+            ship_pending_crashes_using_stored_config(root.path(), token).await
+        } else {
+            ship_pending_crashes(root.path(), endpoint, token).await
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(shipped, 1);
+    assert!(!root.path().join("pending/01-fenced").exists());
+    assert!(!root.path().join("sent/01-fenced").exists());
+    assert!(!root.path().join("pending/02-live").exists());
+    assert_eq!(
+        fs::read(root.path().join("sent/02-live/dump.bin")).unwrap(),
+        b"02-live"
+    );
+}
+
+fn test_metadata_json() -> Vec<u8> {
+    serde_json::to_vec(&CrashMetadata::new(
+        detritus_protocol::SourceId {
+            project: "tests".into(),
+            platform: "linux".into(),
+            version: "1".into(),
+            install_id: uuid::Uuid::nil(),
+        },
+        chrono::Utc::now(),
+        detritus_protocol::CrashKind::PanicTarball,
+        detritus_protocol::BuildInfo {
+            git_sha: "test".into(),
+            profile: "test".into(),
+            target_triple: "test".into(),
+        },
+        serde_json::json!({}),
+    ))
+    .unwrap()
+}
+
+fn serve_uploads(
+    listener: tokio::net::TcpListener,
+    statuses: [&'static str; 2],
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    tokio::spawn(async move {
+        // A second TCP connection is deliberately never accepted.
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        for status in statuses {
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 8\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            // Deliver the body after headers to ensure the client must drain it.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            reader.get_mut().write_all(b"response").await.unwrap();
+        }
+    })
 }
 
 #[tokio::test]

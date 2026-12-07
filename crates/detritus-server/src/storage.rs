@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -7,6 +9,15 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::fs;
+
+const STORAGE_DIRS: [&str; 6] = [
+    "logs",
+    "crashes",
+    "crashes/by-hash",
+    "crashes/by-source",
+    "purged-sources",
+    "tmp",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct SourceKey {
@@ -18,6 +29,18 @@ impl SourceKey {
     pub(crate) fn new(project: String, source_id: String) -> Result<Self, StorageError> {
         validate_component("project", &project)?;
         validate_component("source_id", &source_id)?;
+        if let Ok(parsed) = uuid::Uuid::try_parse(&source_id)
+            && source_id.as_bytes()
+                != parsed
+                    .hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    .as_bytes()
+        {
+            return Err(StorageError::InvalidComponent {
+                name: "source",
+                value: source_id,
+            });
+        }
         Ok(Self { project, source_id })
     }
 
@@ -71,11 +94,49 @@ impl StoragePaths {
         }
     }
 
-    pub(crate) async fn verify_case_sensitive(&self) -> io::Result<()> {
-        let token = uuid::Uuid::new_v4().simple();
-        let lower = format!(".case-probe-{token}-a");
-        let upper = format!(".case-probe-{token}-A");
-        verify_case_sensitive_in(&self.tmp_dir(), &lower, &upper).await
+    pub(crate) fn verify_case_sensitive(&self) -> io::Result<()> {
+        let token = uuid::Uuid::new_v4();
+        self.verify_case_sensitive_with_token(
+            token
+                .simple()
+                .encode_lower(&mut uuid::Uuid::encode_buffer()),
+        )
+    }
+
+    fn verify_case_sensitive_with_token(&self, token: &str) -> io::Result<()> {
+        let root = std::fs::metadata(&self.data_dir)?;
+        for dir in STORAGE_DIRS {
+            check_storage_dir(&self.data_dir.join(dir), &root)?;
+        }
+
+        let pairs = [
+            (
+                format!(".case-probe-{token}-a"),
+                format!(".case-probe-{token}-A"),
+            ),
+            (
+                format!(".case-probe-{token}-café"),
+                format!(".case-probe-{token}-cafe\u{301}"),
+            ),
+        ];
+        let probe = |dir: &Path| {
+            for (name, alias) in &pairs {
+                verify_case_sensitive_in(dir, name, alias)?;
+            }
+            Ok::<(), io::Error>(())
+        };
+        probe(&self.data_dir)?;
+        probe(&self.tmp_dir())?;
+        probe(&self.purged_sources_dir())?;
+        for dir in [self.data_dir.join("logs"), self.indexes_dir()] {
+            probe(&dir)?;
+            for project in std::fs::read_dir(dir)? {
+                let path = project?.path();
+                check_storage_dir(&path, &root)?;
+                probe(&path)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn contains_dir(&self, path: &Path) -> io::Result<bool> {
@@ -118,6 +179,15 @@ impl StoragePaths {
     ///
     /// Returns [`StorageError::Io`] if creating or syncing any storage directory fails.
     pub async fn prepare(&self) -> Result<(), StorageError> {
+        self.ensure_root_dir().await?;
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || storage.prepare_subdirs())
+            .await
+            .map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_root_dir(&self) -> Result<(), StorageError> {
         let parent_path = existing_parent(&self.data_dir);
         let parent_dir = match parent_path {
             Some(parent) => match open_directory_for_sync(parent).await {
@@ -163,16 +233,25 @@ impl StoragePaths {
         if let Some(parent) = parent_dir {
             parent.sync_all().await?;
         }
-        fs::create_dir_all(self.data_dir.join("logs")).await?;
-        fs::create_dir_all(self.data_dir.join("crashes").join("by-hash")).await?;
-        fs::create_dir_all(self.data_dir.join("crashes").join("by-source")).await?;
-        fs::create_dir_all(self.tmp_dir()).await?;
-        fs::create_dir_all(self.purged_sources_dir()).await?;
-        sync_directory(&self.data_dir.join("crashes").join("by-hash")).await?;
-        sync_directory(&self.indexes_dir()).await?;
-        sync_directory(&self.data_dir.join("crashes")).await?;
-        sync_directory(&self.purged_sources_dir()).await?;
-        sync_directory(&self.data_dir).await?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_subdirs(&self) -> io::Result<()> {
+        let root = std::fs::metadata(&self.data_dir)?;
+        // Parents are created and checked before touching any child paths.
+        for dir in STORAGE_DIRS {
+            let path = self.data_dir.join(dir);
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            check_storage_dir(&path, &root)?;
+        }
+        for dir in STORAGE_DIRS.into_iter().rev() {
+            std::fs::File::open(self.data_dir.join(dir))?.sync_all()?;
+        }
+        std::fs::File::open(&self.data_dir)?.sync_all()?;
         Ok(())
     }
 
@@ -294,11 +373,32 @@ pub(crate) async fn sync_directory(path: &Path) -> io::Result<()> {
     open_directory_for_sync(path).await?.sync_all().await
 }
 
-struct ProbeGuard {
-    path: Option<PathBuf>,
+fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let same_device = metadata.dev() == root.dev();
+    #[cfg(not(unix))]
+    let same_device = {
+        let _ = root;
+        false
+    };
+    if !metadata.is_dir() || !same_device {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "storage path must be a real directory on the data_dir filesystem: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
-impl Drop for ProbeGuard {
+struct ProbeGuard<'a> {
+    path: Option<&'a Path>,
+}
+
+impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
             let _ = std::fs::remove_file(path);
@@ -306,30 +406,25 @@ impl Drop for ProbeGuard {
     }
 }
 
-async fn verify_case_sensitive_in(
-    dir: &Path,
-    lower_name: &str,
-    upper_name: &str,
-) -> io::Result<()> {
-    let lower_path = dir.join(lower_name);
-    let upper_path = dir.join(upper_name);
-    let _file = fs::OpenOptions::new()
+fn verify_case_sensitive_in(dir: &Path, name: &str, alias: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&lower_path)
-        .await?;
-    let mut guard = ProbeGuard {
-        path: Some(lower_path.clone()),
-    };
-    let probe = fs::symlink_metadata(&upper_path).await;
-    let cleanup = fs::remove_file(&lower_path).await;
+        .open(&path)?;
+    let mut guard = ProbeGuard { path: Some(&path) };
+    let probe = std::fs::symlink_metadata(dir.join(alias));
+    std::fs::remove_file(&path)?;
     guard.path = None;
     match probe {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "storage data_dir must reside on a case-sensitive filesystem",
+            format!(
+                "storage filesystem aliases case or Unicode normalization in {}",
+                dir.display()
+            ),
         )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => cleanup,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -374,6 +469,29 @@ mod tests {
         let key = SourceKey::new("detritus".to_owned(), "install-42".to_owned())
             .expect("ordinary components are valid");
         assert_eq!(key.canonical(), "detritus/install-42");
+    }
+
+    #[test]
+    fn source_key_requires_canonical_uuid_spelling() {
+        let uuid = uuid::Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
+        let canonical = uuid.to_string();
+        assert_eq!(
+            SourceKey::new("detritus".into(), canonical.clone())
+                .unwrap()
+                .source_id,
+            canonical
+        );
+        for value in [
+            canonical.to_uppercase(),
+            uuid.simple().to_string(),
+            uuid.braced().to_string(),
+            uuid.urn().to_string(),
+        ] {
+            assert!(matches!(
+                SourceKey::new("detritus".into(), value.clone()),
+                Err(StorageError::InvalidComponent { name: "source", value: rejected }) if rejected == value
+            ));
+        }
     }
 
     #[test]
@@ -503,36 +621,69 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn verify_case_sensitive_accepts_case_sensitive_and_rejects_aliasing() {
+    async fn filesystem_probes_reject_case_and_normalization_aliases_and_clean_up() {
         let root = tempfile::tempdir().unwrap();
         let storage = StoragePaths::new(root.path().to_path_buf());
         storage.prepare().await.unwrap();
+        storage.verify_case_sensitive().unwrap();
 
-        storage.verify_case_sensitive().await.unwrap();
+        // Make the alternate lookup resolve on a filesystem that normally
+        // distinguishes the spellings, without requiring a separate mount.
+        for (name, alias) in [("-a", "-A"), ("-café", "-cafe\u{301}")] {
+            let path = storage.tmp_dir().join(alias);
+            fs::write(&path, b"alias target").await.unwrap();
+            let error = verify_case_sensitive_in(&storage.tmp_dir(), name, alias).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(!storage.tmp_dir().join(name).exists());
+            assert_eq!(fs::read(&path).await.unwrap(), b"alias target");
+            fs::remove_file(path).await.unwrap();
+        }
         assert!(
-            fs::read_dir(storage.tmp_dir())
-                .await
+            std::fs::read_dir(storage.tmp_dir())
                 .unwrap()
-                .next_entry()
-                .await
-                .unwrap()
+                .next()
                 .is_none()
         );
+    }
 
-        let err =
-            verify_case_sensitive_in(&storage.tmp_dir(), ".case-probe-alias", ".case-probe-alias")
-                .await
-                .expect_err("aliasing probe must fail closed");
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        assert!(
-            fs::read_dir(storage.tmp_dir())
-                .await
-                .unwrap()
-                .next_entry()
-                .await
-                .unwrap()
-                .is_none()
-        );
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_probes_cover_data_paths_and_existing_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+        for relative in [
+            "",
+            "tmp",
+            "purged-sources",
+            "logs",
+            "logs/project",
+            "crashes/by-source",
+            "crashes/by-source/project",
+        ] {
+            let dir = root.path().join(relative);
+            fs::create_dir_all(&dir).await.unwrap();
+            for alias in [".case-probe-test-A", ".case-probe-test-cafe\u{301}"] {
+                fs::write(dir.join(alias), b"alias target").await.unwrap();
+                let error = storage
+                    .verify_case_sensitive_with_token("test")
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported,
+                    "{relative}/{alias}"
+                );
+                fs::remove_file(dir.join(alias)).await.unwrap();
+            }
+        }
+        storage.verify_case_sensitive().unwrap();
+        for relative in ["logs", "crashes/by-source"] {
+            let path = root.path().join(relative).join("invalid-project");
+            std::os::unix::fs::symlink(root.path(), &path).unwrap();
+            let error = storage.verify_case_sensitive().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            fs::remove_file(path).await.unwrap();
+        }
     }
 
     #[cfg(unix)]

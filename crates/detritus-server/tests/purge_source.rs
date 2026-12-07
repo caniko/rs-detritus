@@ -335,6 +335,50 @@ async fn assert_ingest_fenced(server: &TestServer) {
 #[tokio::test]
 async fn storage_root_is_exclusive_until_graceful_shutdown() {
     let server = TestServer::start(true, "detritus/").await;
+    assert_storage_root_contended(&server).await;
+    let root = server.stop().await;
+    TestServer::start_with_root(root, true, "detritus/")
+        .await
+        .stop()
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn contending_startup_does_not_restore_missing_fence_directory() {
+    let server = TestServer::start(true, "detritus/").await;
+    let fences = server.root.path().join("purged-sources");
+    fs::remove_dir(&fences).await.unwrap();
+
+    assert_storage_root_contended(&server).await;
+    assert!(!fences.exists());
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        logs.export(log_request(CRASH_SOURCE, 1))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Internal
+    );
+    assert_eq!(
+        server.crash(CRASH_SOURCE).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        server
+            .purge(PROJECT, CRASH_SOURCE, Some(BEARER))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!fences.exists());
+    server.stop().await;
+}
+
+#[cfg(unix)]
+async fn assert_storage_root_contended(server: &TestServer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = ServerConfig {
         bind: listener.local_addr().unwrap(),
@@ -363,12 +407,6 @@ async fn storage_root_is_exclusive_until_graceful_shutdown() {
             .map(std::io::Error::kind),
         Some(std::io::ErrorKind::WouldBlock)
     );
-
-    let root = server.stop().await;
-    TestServer::start_with_root(root, true, "detritus/")
-        .await
-        .stop()
-        .await;
 }
 
 #[tokio::test]
@@ -406,6 +444,55 @@ async fn fence_storage_error_blocks_ingest_and_purge() {
         StatusCode::INTERNAL_SERVER_ERROR
     );
     drop(logs);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn noncanonical_uuid_requests_are_rejected_without_affecting_the_canonical_source() {
+    let server = TestServer::start(true, "detritus/").await;
+    let source = uuid::Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
+    let canonical = source.to_string();
+    let existing = server
+        .root
+        .path()
+        .join(format!("logs/{PROJECT}/{canonical}/kept.ndjson"));
+    write(&existing, b"existing log\n").await;
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    for alias in [
+        canonical.to_uppercase(),
+        source.simple().to_string(),
+        source.braced().to_string(),
+        source.urn().to_string(),
+    ] {
+        assert_eq!(
+            server.purge(PROJECT, &alias, Some(BEARER)).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{alias}"
+        );
+        assert_eq!(
+            logs.export(log_request(&alias, 1))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument,
+            "{alias}"
+        );
+    }
+
+    assert!(
+        fs::read_dir(server.root.path().join("purged-sources"))
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&existing).await.unwrap(), b"existing log\n");
+    logs.export(log_request(&canonical, 2)).await.unwrap();
+    assert_eq!(server.crash(&canonical).await.status(), StatusCode::CREATED);
     server.stop().await;
 }
 

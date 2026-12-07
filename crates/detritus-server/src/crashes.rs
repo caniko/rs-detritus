@@ -190,11 +190,14 @@ async fn crashes_inner(
     let dump = dump.ok_or(CrashError::MissingPart("dump"))?;
     let guard = state.maintenance.clone().lock_owned().await;
     let storage = state.storage.clone();
+    let root_lock = state.root_lock.clone();
     let dump = tokio::spawn(
         async move {
             // Publish blobs and their index within the same lock, including if
             // the client disconnects. A blob snapshot alone misses this race.
             let _guard = guard;
+            let _root_lock = root_lock;
+            let staging = staging;
             check_purge_fence(&storage, &source).await?;
             let dump = dump.publish(&storage).await?;
             let mut pointers = Vec::with_capacity(attachments.len());

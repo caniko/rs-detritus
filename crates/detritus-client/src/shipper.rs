@@ -81,7 +81,7 @@ impl CrashShipper {
     ///
     /// # Errors
     ///
-    /// See [`ship_pending_crashes_with_config`]. Failed entries remain pending.
+    /// See [`ship_pending_crashes_with_config`].
     pub async fn ship_pending(
         &self,
         spool_dir: impl AsRef<Path>,
@@ -179,6 +179,7 @@ pub enum ShipError {
 }
 
 /// Ships pending crash artifacts and moves successful entries to `sent/`.
+/// Entries rejected with `410 Gone` are discarded so other crashes can ship.
 ///
 /// A filesystem lock on `spool_dir/.lock` prevents two processes from scanning
 /// the same pending directory concurrently. One spool directory per process is
@@ -207,7 +208,8 @@ pub async fn ship_pending_crashes(
 /// stored metadata cannot be parsed, [`ShipError::Protocol`] if multipart
 /// encoding fails, [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if the upload request fails, or
-/// [`ShipError::Status`] if the server rejects an upload.
+/// [`ShipError::Status`] if the server rejects an upload with a status other
+/// than `410 Gone`.
 pub async fn ship_pending_crashes_with_config(
     spool_dir: impl AsRef<Path>,
     endpoint: Url,
@@ -236,13 +238,18 @@ async fn ship_pending_with_client(
 
     let mut shipped = 0;
     for entry in pending_entries(&pending)? {
-        ship_one(&entry, &sent, endpoint, token, config, client).await?;
-        shipped += 1;
+        if matches!(
+            ship_one(&entry, &sent, endpoint, token, config, client).await?,
+            UploadOutcome::Accepted
+        ) {
+            shipped += 1;
+        }
     }
     Ok(shipped)
 }
 
 /// Ships pending crash artifacts using each entry's stored endpoint.
+/// Entries rejected with `410 Gone` are discarded so other crashes can ship.
 ///
 /// The caller supplies the bearer token. The token is never read from the spool;
 /// each pending entry only contributes its stored endpoint and sent-entry
@@ -260,7 +267,8 @@ async fn ship_pending_with_client(
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload. The first error aborts the run.
+/// the server rejects an upload with a status other than `410 Gone`. The first
+/// error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -285,7 +293,8 @@ pub async fn ship_pending_crashes_using_stored_config(
 /// [`ShipError::MissingStoredConfig`] if a pending entry lacks a usable
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload. The first error aborts the run.
+/// the server rejects an upload with a status other than `410 Gone`. The first
+/// error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config_with_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -313,9 +322,13 @@ async fn ship_stored_with_client(
     let mut max_retention_days = None;
     for entry in pending_entries(&pending)? {
         let (endpoint, retention_days) = resolve_stored_endpoint(&entry)?;
-        ship_one(&entry, &sent, &endpoint, token, config, client).await?;
-        record_retention(&mut max_retention_days, retention_days);
-        shipped += 1;
+        if matches!(
+            ship_one(&entry, &sent, &endpoint, token, config, client).await?,
+            UploadOutcome::Accepted
+        ) {
+            record_retention(&mut max_retention_days, retention_days);
+            shipped += 1;
+        }
     }
     cleanup_sent(&sent, retention_or_default(max_retention_days))?;
     Ok(shipped)
@@ -335,6 +348,11 @@ fn pending_entries(pending: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+enum UploadOutcome {
+    Accepted,
+    Gone,
+}
+
 async fn ship_one(
     entry: &Path,
     sent: &Path,
@@ -342,9 +360,14 @@ async fn ship_one(
     token: &SecretString,
     config: &ShipConfig,
     client: &reqwest::Client,
-) -> Result<(), ShipError> {
+) -> Result<UploadOutcome, ShipError> {
     let envelope = read_envelope(entry)?;
-    post_envelope(endpoint, token, &envelope, config, client).await?;
+    let outcome = post_envelope(endpoint, token, &envelope, config, client).await?;
+    if matches!(outcome, UploadOutcome::Gone) {
+        fs::remove_dir_all(entry)?;
+        tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
+        return Ok(outcome);
+    }
     let destination = sent.join(
         entry
             .file_name()
@@ -354,7 +377,7 @@ async fn ship_one(
         fs::remove_dir_all(&destination)?;
     }
     fs::rename(entry, destination)?;
-    Ok(())
+    Ok(outcome)
 }
 
 fn read_envelope(entry: &Path) -> Result<CrashEnvelope, ShipError> {
@@ -394,7 +417,7 @@ async fn post_envelope(
     envelope: &CrashEnvelope,
     config: &ShipConfig,
     client: &reqwest::Client,
-) -> Result<(), ShipError> {
+) -> Result<UploadOutcome, ShipError> {
     install_default_crypto_provider();
 
     // Build a locally-owned envelope with compressed bytes plus the matching
@@ -460,15 +483,30 @@ async fn post_envelope(
         .body(body)
         .send()
         .await?;
-    if response.status().is_success() {
-        // HTTP/1 connections return to the pool only after the response body is
-        // consumed. Stream and discard it to keep memory bounded; the client's
-        // read and total timeouts also apply while draining.
-        while response.chunk().await?.is_some() {}
-        Ok(())
+    let status = response.status();
+    let outcome = if status.is_success() {
+        UploadOutcome::Accepted
+    } else if status == reqwest::StatusCode::GONE {
+        UploadOutcome::Gone
     } else {
-        Err(ShipError::Status(response.status()))
+        return Err(ShipError::Status(status));
+    };
+    // HTTP/1 connections return to the pool only after the body is consumed.
+    // Stream and discard it to keep memory bounded.
+    loop {
+        match response.chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            // The final status already fenced this entry, even if the body
+            // cannot be read. Dropping the response closes the connection.
+            Err(error) if matches!(outcome, UploadOutcome::Gone) => {
+                tracing::debug!(%error, "could not drain 410 Gone response");
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
+    Ok(outcome)
 }
 
 fn crash_url(endpoint: &Url) -> Url {
