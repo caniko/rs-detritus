@@ -23,6 +23,7 @@ const PROJECT: &str = "detritus";
 const A: &str = "install-a";
 const B: &str = "install-b";
 const BEARER: &str = "secret-token";
+const CRASH_SOURCE: &str = "11111111-1111-1111-1111-111111111111";
 
 #[tokio::test]
 async fn purge_requires_bearer_capability_and_source_scope() {
@@ -225,35 +226,155 @@ async fn purge_can_retry_after_a_corrupt_surviving_index_is_repaired() {
 }
 
 #[tokio::test]
+async fn purge_retries_blob_removal_after_restart_without_losing_indexes() {
+    let server = TestServer::start(true, "detritus/").await;
+    let root = server.root.path();
+    let [removed, blocked] = ["11", "22"].map(|byte| byte.repeat(32));
+    let removed_shard = root.join("crashes/by-hash/11");
+    fs::create_dir(&removed_shard).await.unwrap();
+    let blocked_blob = root.join(format!("crashes/by-hash/22/{blocked}.bin"));
+    fs::create_dir_all(&blocked_blob).await.unwrap();
+    let index = root.join(format!("crashes/by-source/{PROJECT}/{A}/crash.json"));
+    write(
+        &index,
+        json!({"dump": {"sha256": removed}, "attachments": [{"sha256": blocked}]})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let log = root.join(format!("logs/{PROJECT}/{A}/one.ndjson"));
+    write(&log, b"one\n").await;
+    assert_eq!(
+        server.purge(PROJECT, A, Some(BEARER)).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!log.exists());
+    assert!(index.exists(), "retry must retain the blob references");
+    fs::remove_dir(&blocked_blob).await.unwrap();
+    write(&blocked_blob, b"remaining blob").await;
+    let server = TestServer::start_with_root(server.stop().await, true, "detritus/").await;
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        logs.export(log_request(A, 1)).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    drop(logs);
+    let stats = server.purge_ok(A).await;
+    assert_eq!(stats["blobs_deleted"], 1);
+    assert_eq!(stats["indexes_deleted"], 1);
+    assert!(!index.exists());
+    assert!(!blocked_blob.exists());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn purge_fences_ingest_across_restart_without_affecting_siblings() {
+    const SIBLING: &str = "22222222-2222-2222-2222-222222222222";
+    let server = TestServer::start(true, "detritus/").await;
+    let root = server.root.path().to_path_buf();
+    let tmp = root.join("tmp");
+    fs::remove_dir(&tmp).await.unwrap();
+    let zeros =
+        json!({"logs_deleted": 0, "indexes_deleted": 0, "blobs_deleted": 0, "bytes_freed": 0});
+    assert_eq!(server.purge_ok(CRASH_SOURCE).await, zeros);
+    assert_eq!(server.purge_ok(CRASH_SOURCE).await, zeros);
+    assert_ingest_fenced(&server).await;
+    assert!(!tmp.exists(), "late upload must not create staging");
+    let server = TestServer::start_with_root(server.stop().await, true, "detritus/").await;
+    assert_ingest_fenced(&server).await;
+    for path in [
+        tmp,
+        root.join("crashes/by-hash"),
+        root.join("crashes/by-source"),
+    ] {
+        assert!(
+            fs::read_dir(path)
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    logs.export(log_request(SIBLING, 1)).await.unwrap();
+    assert_eq!(server.crash(SIBLING).await.status(), StatusCode::CREATED);
+    drop(logs);
+    let _root = server.stop().await;
+    assert!(!root.join(format!("logs/{PROJECT}/{CRASH_SOURCE}")).exists());
+    assert!(root.join(format!("logs/{PROJECT}/{SIBLING}")).exists());
+}
+
+async fn assert_ingest_fenced(server: &TestServer) {
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    let error = logs.export(log_request(CRASH_SOURCE, 1)).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(), "source has been purged");
+    let crash = server.crash(CRASH_SOURCE).await;
+    assert_eq!(crash.status(), StatusCode::GONE);
+    assert_eq!(
+        crash.json::<Value>().await.unwrap(),
+        json!({"error": {"code": 410, "message": "source has been purged"}})
+    );
+}
+
+#[tokio::test]
+async fn fence_storage_error_blocks_ingest_and_purge() {
+    let server = TestServer::start(true, "detritus/").await;
+    let root = server.root.path();
+    write(
+        &root.join("purged-sources").join(PROJECT),
+        b"not a directory",
+    )
+    .await;
+    let log = root.join(format!("logs/{PROJECT}/{CRASH_SOURCE}/one.ndjson"));
+    write(&log, b"one\n").await;
+    assert_eq!(
+        server
+            .purge(PROJECT, CRASH_SOURCE, Some(BEARER))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(fs::read(&log).await.unwrap(), b"one\n");
+    let mut logs = LogsServiceClient::connect(server.url.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        logs.export(log_request(CRASH_SOURCE, 1))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Internal
+    );
+    assert_eq!(
+        server.crash(CRASH_SOURCE).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    drop(logs);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn purge_removes_a_crash_uploaded_over_http_with_an_attachment() {
-    const SOURCE: &str = "11111111-1111-1111-1111-111111111111";
+    let source = CRASH_SOURCE;
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
     fs::remove_dir(root.join("tmp")).await.unwrap();
-    let metadata = json!({
-        "schema_version": PROTOCOL_VERSION,
-        "source": {"project": PROJECT, "platform": "linux", "version": "0.1.0", "install_id": SOURCE},
-        "timestamp": "2026-05-19T00:00:00Z",
-        "kind": "PanicTarball",
-        "build": {"git_sha": "test", "profile": "dev", "target_triple": "x86_64-unknown-linux-gnu"},
-        "context": null,
-        "attachments": [{"key": "log", "content_type": "application/octet-stream", "len": 10}],
-    });
-    let body = format!(
-        "--upload\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{metadata}\r\n\
-         --upload\r\nContent-Disposition: form-data; name=\"dump\"\r\n\r\ndump\r\n\
-         --upload\r\nContent-Disposition: form-data; name=\"attach:log\"\r\n\r\nattachment\r\n\
-         --upload--\r\n"
-    );
-    let response = server
-        .client
-        .post(format!("{}/v1/crashes", server.url))
-        .bearer_auth(BEARER)
-        .header("content-type", "multipart/form-data; boundary=upload")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
+    let response = server.crash(source).await;
     assert_eq!(
         response.status(),
         StatusCode::CREATED,
@@ -269,7 +390,7 @@ async fn purge_removes_a_crash_uploaded_over_http_with_an_attachment() {
             .unwrap()
             .is_none()
     );
-    let indexes = root.join(format!("crashes/by-source/{PROJECT}/{SOURCE}"));
+    let indexes = root.join(format!("crashes/by-source/{PROJECT}/{source}"));
     let index = fs::read_dir(&indexes)
         .await
         .unwrap()
@@ -285,7 +406,7 @@ async fn purge_removes_a_crash_uploaded_over_http_with_an_attachment() {
         path
     });
     assert_eq!(
-        server.purge_ok(SOURCE).await,
+        server.purge_ok(source).await,
         json!({"logs_deleted": 0, "indexes_deleted": 1, "blobs_deleted": 2, "bytes_freed": index_bytes + 14})
     );
     assert!(!indexes.exists());
@@ -315,7 +436,7 @@ async fn purge_refuses_a_symlinked_project_directory() {
 }
 
 #[tokio::test]
-async fn purge_closes_the_writer_and_audits_before_it_reopens() {
+async fn purge_closes_the_writer_and_audits_without_reopening() {
     const SOURCE: &str = "audit-source";
     let audit = tempfile::NamedTempFile::new().expect("audit file");
     let writer = audit.reopen().expect("audit writer");
@@ -379,31 +500,12 @@ async fn purge_closes_the_writer_and_audits_before_it_reopens() {
         })
     );
 
-    client
-        .export(log_request(SOURCE, 2))
-        .await
-        .expect("reopened source gets a fresh rate-limit bucket");
+    let error = client.export(log_request(SOURCE, 2)).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(), "source has been purged");
     drop(client);
-    // Keep the directory alive after graceful shutdown flushes the reopened writer.
-    let TestServer {
-        root,
-        shutdown,
-        task,
-        ..
-    } = server;
-    shutdown.send(()).unwrap();
-    task.await.unwrap().unwrap();
-    let mut entries = fs::read_dir(&logs).await.expect("reopened log directory");
-    let file = entries
-        .next_entry()
-        .await
-        .unwrap()
-        .expect("reopened log file");
-    let data = fs::read_to_string(file.path()).await.unwrap();
-    let line: Value = serde_json::from_str(&data).expect("exactly one NDJSON record");
-    assert_eq!(line["time_unix_nano"], 2);
-    assert!(entries.next_entry().await.unwrap().is_none());
-    drop(root);
+    let _root = server.stop().await;
+    assert!(!logs.exists());
 }
 
 fn log_request(source: &str, time_unix_nano: u64) -> tonic::Request<ExportLogsServiceRequest> {
@@ -457,11 +559,14 @@ struct TestServer {
 
 impl TestServer {
     async fn start(can_purge: bool, source_prefix: &str) -> Self {
+        Self::start_with_root(TempDir::new().expect("storage"), can_purge, source_prefix).await
+    }
+
+    async fn start_with_root(root: TempDir, can_purge: bool, source_prefix: &str) -> Self {
         static CRYPTO: std::sync::Once = std::sync::Once::new();
         CRYPTO.call_once(|| {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
-        let root = TempDir::new().expect("storage");
         let tokens = root.path().join("tokens.toml");
         let hash = include_str!("fixtures/legacy-token.phc").trim();
         let capability = if can_purge { "can_purge = true" } else { "" };
@@ -519,6 +624,32 @@ impl TestServer {
         server
     }
 
+    async fn crash(&self, source: &str) -> Response {
+        let metadata = json!({
+            "schema_version": PROTOCOL_VERSION,
+            "source": {"project": PROJECT, "platform": "linux", "version": "0.1.0", "install_id": source},
+            "timestamp": "2026-05-19T00:00:00Z",
+            "kind": "PanicTarball",
+            "build": {"git_sha": "test", "profile": "dev", "target_triple": "x86_64-unknown-linux-gnu"},
+            "context": null,
+            "attachments": [{"key": "log", "content_type": "application/octet-stream", "len": 10}],
+        });
+        let body = format!(
+            "--upload\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{metadata}\r\n\
+             --upload\r\nContent-Disposition: form-data; name=\"dump\"\r\n\r\ndump\r\n\
+             --upload\r\nContent-Disposition: form-data; name=\"attach:log\"\r\n\r\nattachment\r\n\
+             --upload--\r\n"
+        );
+        self.client
+            .post(format!("{}/v1/crashes", self.url))
+            .bearer_auth(BEARER)
+            .header("content-type", "multipart/form-data; boundary=upload")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
     async fn purge(&self, project: &str, install_id: &str, token: Option<&str>) -> Response {
         let request = self
             .client
@@ -548,12 +679,13 @@ impl TestServer {
             .expect("metrics text")
     }
 
-    async fn stop(self) {
+    async fn stop(self) -> TempDir {
         self.shutdown.send(()).expect("send shutdown");
         self.task
             .await
             .expect("server task")
             .expect("server shutdown");
+        self.root
     }
 }
 

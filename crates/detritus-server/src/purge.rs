@@ -20,7 +20,7 @@ use crate::{
     janitor::{JanitorError, JanitorStats, collect_files, is_crash_index, read_index_hashes},
     metrics::Metrics,
     server::AppState,
-    storage::SourceKey,
+    storage::{SourceKey, StoragePaths, sync_directory},
 };
 
 pub(crate) const PURGE_SOURCE_PATH: &str = "/v1/admin/purge-source";
@@ -127,9 +127,12 @@ async fn delete_source(
     source: &SourceKey,
     stats: &mut JanitorStats,
 ) -> Result<(), JanitorError> {
+    let storage = &state.storage;
+    storage
+        .mark_source_purged(&source.project, &source.source_id)
+        .await?;
     state.writers.close_source(source).await;
     state.metrics.remove_writer_queue_depth(&source.canonical());
-    let storage = &state.storage;
     let indexes_dir = storage.source_indexes_dir(source);
     let indexes = collect_files(storage, &indexes_dir, None).await?;
     let mut candidates = HashSet::new();
@@ -148,34 +151,30 @@ async fn delete_source(
     let logs = collect_files(storage, &logs_dir, None).await?;
     let log_bytes = tree_bytes(&logs).await?;
     let index_bytes = tree_bytes(&indexes).await?;
-    let mut blobs = Vec::new();
+
+    if remove_source_dir(storage, &logs_dir).await? {
+        stats.logs_deleted = logs.len() as u64;
+        stats.bytes_freed += log_bytes;
+    }
+
+    // Keep the indexes until the blob unlinks are durable. A retry needs
+    // their hashes even if some of the blobs have already been removed.
+    let mut shards = HashSet::new();
     for hash in candidates {
         let path = storage.blob_path(&hash);
         let shard = path.parent().expect("blob path includes its shard");
         if !storage.contains_dir(shard).await? {
             continue;
         }
-        match fs::symlink_metadata(&path).await {
-            Ok(meta) if meta.is_file() => blobs.push((path, meta.len())),
+        let len = match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() => meta.len(),
             Ok(_) => {
                 return Err(io::Error::other(format!("invalid blob: {}", path.display())).into());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
-        }
-    }
-
-    // Finish all reads before any deletion so a failed scan can be retried.
-    if remove_source_dir(&logs_dir).await? {
-        stats.logs_deleted = logs.len() as u64;
-        stats.bytes_freed += log_bytes;
-    }
-    if remove_source_dir(&indexes_dir).await? {
-        stats.indexes_deleted = indexes.len() as u64;
-        stats.bytes_freed += index_bytes;
-    }
-    for (path, len) in blobs {
-        match fs::remove_file(path).await {
+        };
+        match fs::remove_file(&path).await {
             Ok(()) => {
                 stats.blobs_deleted += 1;
                 stats.bytes_freed += len;
@@ -183,6 +182,14 @@ async fn delete_source(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        shards.insert(shard.to_path_buf());
+    }
+    for shard in shards {
+        sync_directory(&shard).await?;
+    }
+    if remove_source_dir(storage, &indexes_dir).await? {
+        stats.indexes_deleted = indexes.len() as u64;
+        stats.bytes_freed += index_bytes;
     }
     Ok(())
 }
@@ -195,12 +202,19 @@ async fn tree_bytes(files: &[PathBuf]) -> io::Result<u64> {
     Ok(bytes)
 }
 
-async fn remove_source_dir(path: &Path) -> io::Result<bool> {
-    match fs::remove_dir_all(path).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+async fn remove_source_dir(storage: &StoragePaths, path: &Path) -> io::Result<bool> {
+    let removed = match fs::remove_dir_all(path).await {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let parent = path
+        .parent()
+        .expect("source directory includes its project");
+    if storage.contains_dir(parent).await? {
+        sync_directory(parent).await?;
     }
+    Ok(removed)
 }
 
 pub(crate) fn record_purge(

@@ -125,6 +125,7 @@ impl LogsHandler {
             }
         }
 
+        let mut batch = Vec::with_capacity(resource_logs_batch.len());
         for resource_logs in resource_logs_batch {
             let source = source_from_resource_logs(&resource_logs)?;
             if !token.permits(&source) {
@@ -132,8 +133,26 @@ impl LogsHandler {
                     "token is not permitted to write this source",
                 ));
             }
-            // Don't reopen a writer while purge is draining and deleting it.
-            let _guard = self.maintenance.lock().await;
+            batch.push((source, resource_logs));
+        }
+
+        // Validate every source and enqueue under the same lock as purge.
+        let _guard = self.maintenance.lock().await;
+        for (source, _) in &batch {
+            let purged = self
+                .writers
+                .storage
+                .is_source_purged(&source.project, &source.source_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, ?source, "failed to check source purge fence");
+                    Status::internal("failed to check source purge fence")
+                })?;
+            if purged {
+                return Err(Status::failed_precondition("source has been purged"));
+            }
+        }
+        for (source, resource_logs) in batch {
             self.rate_limiter
                 .check_logs(&token, &source)
                 .await

@@ -247,3 +247,57 @@ async fn utf8_schema_errors_are_bounded_without_panicking_or_writing_records() {
     );
     pool.shutdown().await;
 }
+
+#[tokio::test]
+async fn fenced_resource_rejects_entire_batch_before_enqueue() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StoragePaths::new(dir.path().to_owned());
+    storage.prepare().await.unwrap();
+    storage.mark_source_purged("tests", "purged").await.unwrap();
+    let pool = LogWriterPool::new(storage);
+    let handler = LogsHandler::new(
+        pool.clone(),
+        RateLimiter::new(crate::RateLimitConfig::default()),
+        Metrics::new().unwrap(),
+        SchemaRegistry::empty(),
+        Arc::default(),
+    );
+    let store = TokenStore::for_tests(vec![TestToken {
+        id: "test".into(),
+        secret_hash: include_str!("../../tests/fixtures/legacy-token.phc")
+            .trim()
+            .into(),
+        project: "tests".into(),
+        source_prefix: "tests/".into(),
+    }]);
+    let mut live = resource_logs();
+    live.scope_logs.push(ScopeLogs {
+        log_records: vec![LogRecord::default()],
+        ..Default::default()
+    });
+    let mut purged = live.clone();
+    purged.resource.as_mut().unwrap().attributes[3] = attr(
+        "source.install_id",
+        any_value::Value::StringValue("purged".into()),
+    );
+    let mut request = Request::new(ExportLogsServiceRequest {
+        resource_logs: vec![live, purged],
+    });
+    request.metadata_mut().insert(
+        GRPC_VERSION_KEY,
+        PROTOCOL_VERSION.to_string().parse().unwrap(),
+    );
+    request
+        .extensions_mut()
+        .insert(store.authenticate("secret-token").unwrap());
+    let error = handler.export(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(), "source has been purged");
+    pool.shutdown().await;
+    assert!(
+        std::fs::read_dir(dir.path().join("logs"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}

@@ -89,7 +89,9 @@ The janitor removes expired log files, expired crash source indexes, and then an
 If a surviving crash index is corrupt, the janitor logs an error with its path
 and still deletes expired logs and indexes. It skips blob deletion for that cycle
 because the corrupt index may still reference live blobs. Blob cleanup resumes
-after the index is repaired, removed, or expires.
+after the index is repaired, removed, or expires. Corrupt crash indexes belonging
+to a purged source do not expire; repair the index and retry the purge so blob
+cleanup can resume.
 
 ## Purging a source
 
@@ -104,24 +106,32 @@ Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
 `Content-Type: application/json`, and a body such as:
 
 ```json
-{"project":"regicide","install_id":"11111111-1111-1111-1111-111111111111"}
+{ "project": "regicide", "install_id": "11111111-1111-1111-1111-111111111111" }
 ```
 
-The server closes the source's log writer and checks crash references before
-deleting anything. If a crash index needed for that check cannot be read or
-parsed, the request returns `500` without deleting the source's files; retry
-after repairing or removing the corrupt index. A logs-only purge does not check
-other sources' indexes. Only dumps and attachments referenced by the target
-source but by no surviving index are deleted. A successful response is `200 OK`
-with `logs_deleted`, `indexes_deleted`, `blobs_deleted`, and `bytes_freed`. An
-unknown or already deleted source returns zero for every count. The periodic
-janitor can still clean up orphans left by an interrupted purge.
+The server permanently fences the exact `(project, install_id)` before draining
+its log writer or deleting data. The parent directory of `--data-dir` must exist
+before startup so the server can make the storage root and `purged-sources/`
+durable before serving. The fence survives restarts and retention
+sweeps. Later log exports return gRPC `FailedPrecondition`; crash uploads that
+have not yet been published when the fence is set return HTTP `410 Gone`, even
+if they started before the purge.
+
+The server checks crash references before deleting source files. A logs-only
+purge does not check other sources' indexes. Dumps and attachments referenced
+only by the target source are removed before its crash indexes. If deletion
+fails, the fence stays in place and retention keeps any remaining crash indexes
+for the retry. Retry the same request after fixing the storage error or
+repairing an unreadable index.
+
+A successful response is `200 OK` with `logs_deleted`, `indexes_deleted`,
+`blobs_deleted`, and `bytes_freed`. Purging an unknown or already deleted
+source returns zero for every count and leaves the source fenced.
 
 A missing or invalid bearer returns `401`. A token without purge capability
 returns `403` before the body is parsed. For a purge-enabled token, an invalid
 body or path component returns `400`, an out-of-scope source `403`, and a storage
-failure `500`. Ingest rate limits do not apply. Purging does not block future
-uploads for that source; stop them upstream if the source must stay deleted.
+failure `500`. Ingest rate limits do not apply.
 
 Each call emits a structured `purge_source` event at `detritus::audit` with the token ID
 (not the bearer), project, source ID, deletion counts, and `ok` or `error`. Unavailable

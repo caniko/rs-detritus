@@ -124,6 +124,7 @@ async fn crashes_inner(
     if !token.permits(&source) {
         return Err(CrashError::PermissionDenied);
     }
+    check_purge_fence(&state.storage, &source).await?;
     state
         .rate_limiter
         .check_crashes(token, &source)
@@ -194,6 +195,7 @@ async fn crashes_inner(
             // Publish blobs and their index within the same lock, including if
             // the client disconnects. A blob snapshot alone misses this race.
             let _guard = guard;
+            check_purge_fence(&storage, &source).await?;
             let dump = dump.publish(&storage).await?;
             let mut pointers = Vec::with_capacity(attachments.len());
             for (key, content_type, blob) in attachments {
@@ -227,6 +229,16 @@ async fn crashes_inner(
             dedup: dump.dedup,
         }),
     ))
+}
+
+async fn check_purge_fence(storage: &StoragePaths, source: &SourceKey) -> Result<(), CrashError> {
+    if storage
+        .is_source_purged(&source.project, &source.source_id)
+        .await?
+    {
+        return Err(CrashError::SourcePurged);
+    }
+    Ok(())
 }
 
 async fn read_metadata(mut field: Field<'_>) -> Result<CrashMetadata, CrashError> {
@@ -346,9 +358,10 @@ async fn write_index(
 ) -> Result<(), CrashError> {
     let timestamp = metadata.timestamp.format("%Y%m%dT%H%M%S%.fZ").to_string();
     let path = storage.index_path(source, &timestamp, &dump.sha256);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("crash index path missing parent"))?;
+    fs::create_dir_all(parent).await?;
     let index = CrashIndex {
         metadata,
         dump: BlobPointer {
@@ -367,7 +380,14 @@ async fn write_index(
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
-    fs::rename(tmp, path).await?;
+    fs::rename(tmp, &path).await?;
+    let indexes_root = storage.indexes_dir();
+    for dir in parent.ancestors() {
+        crate::storage::sync_directory(dir).await?;
+        if dir == indexes_root {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -381,6 +401,8 @@ pub(crate) enum CrashError {
     ProtocolVersion { actual: u32, expected: u32 },
     #[error("token is not permitted to write this source")]
     PermissionDenied,
+    #[error("source has been purged")]
+    SourcePurged,
     #[error("crash rate limit exceeded")]
     RateLimited,
     #[error("payload exceeds maximum size of {max} bytes")]
@@ -433,6 +455,7 @@ impl CrashError {
             }
             Self::ProtocolVersion { .. } => StatusCode::PRECONDITION_FAILED,
             Self::PermissionDenied => StatusCode::FORBIDDEN,
+            Self::SourcePurged => StatusCode::GONE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::SchemaValidation { .. } => StatusCode::UNPROCESSABLE_ENTITY,

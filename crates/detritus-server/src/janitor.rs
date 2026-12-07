@@ -127,16 +127,32 @@ async fn collect_index_references(
     ttl_days: u64,
     stats: &mut JanitorStats,
 ) -> Result<HashSet<String>, JanitorError> {
-    let files = collect_files(storage, &storage.indexes_dir(), None).await?;
+    let root = storage.indexes_dir();
+    let files = collect_files(storage, &root, None).await?;
     let mut referenced = HashSet::new();
     let mut corrupt = None;
     for file in files.into_iter().filter(|file| is_crash_index(file)) {
         if is_older_than(&file, ttl_days).await? {
-            let len = file_len(&file).await;
-            fs::remove_file(&file).await?;
-            stats.indexes_deleted += 1;
-            stats.bytes_freed += len;
-            continue;
+            // A failed purge still needs its index hashes on retry.
+            let mut parts = file
+                .strip_prefix(&root)
+                .expect("index is below root")
+                .iter();
+            let project = parts.next().and_then(std::ffi::OsStr::to_str);
+            let source = parts.next().and_then(std::ffi::OsStr::to_str);
+            let fenced = match (project, source, parts.next()) {
+                (Some(project), Some(source), Some(_)) => {
+                    storage.is_source_purged(project, source).await?
+                }
+                _ => false,
+            };
+            if !fenced {
+                let len = file_len(&file).await;
+                fs::remove_file(&file).await?;
+                stats.indexes_deleted += 1;
+                stats.bytes_freed += len;
+                continue;
+            }
         }
         match read_index_hashes(&file).await {
             Ok(hashes) => referenced.extend(hashes),

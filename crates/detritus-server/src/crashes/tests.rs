@@ -133,6 +133,75 @@ async fn staged_crash_can_finish_after_a_sweep() {
 }
 
 #[tokio::test]
+async fn staged_crash_cannot_publish_after_successful_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut token, metadata) = setup(dir.path()).await;
+    token.can_purge = true;
+    let guard = state.maintenance.lock().await;
+    let purge = crate::purge::purge_source(
+        State(state.clone()),
+        Extension(token.clone()),
+        axum::http::Request::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"project": "tests", "install_id": Uuid::nil()}).to_string(),
+            ))
+            .unwrap(),
+    );
+    tokio::pin!(purge);
+    // Queue purge first while the lock is held, then let the upload stage.
+    assert!(futures_util::poll!(&mut purge).is_pending());
+    let upload = crashes_inner(
+        &state,
+        &token,
+        headers(),
+        body(&[
+            (Some("metadata"), &metadata),
+            (Some("dump"), b"dump"),
+            (Some("attach:context"), b"context"),
+        ]),
+    );
+    tokio::pin!(upload);
+    let tmp = state.storage.tmp_dir();
+    tokio::select! {
+        result = &mut upload => panic!("upload finished before purge: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(upload_dir) = fs::read_dir(&tmp).await.unwrap().next_entry().await.unwrap() {
+                    let mut parts = fs::read_dir(upload_dir.path()).await.unwrap();
+                    if parts.next_entry().await.unwrap().is_some()
+                        && parts.next_entry().await.unwrap().is_some()
+                    {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }) => result.expect("upload did not stage its dump"),
+    }
+
+    drop(guard);
+    assert_eq!(purge.await.status(), StatusCode::OK);
+    let response = upload.await.unwrap_err().into_response();
+    assert_eq!(response.status(), StatusCode::GONE);
+    for path in [
+        tmp,
+        state.storage.indexes_dir(),
+        dir.path().join("crashes/by-hash"),
+    ] {
+        assert!(
+            fs::read_dir(path)
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn malformed_parts_sizes_and_headers_return_structured_errors() {
     let dir = tempfile::tempdir().unwrap();
     let (state, token, metadata) = setup(dir.path()).await;
