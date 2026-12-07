@@ -314,16 +314,38 @@ async fn fenced_resource_rejects_entire_batch_before_enqueue() {
             .code(),
         tonic::Code::Unavailable
     );
-    // Each export constructs a fresh HashSet with a different iteration seed.
-    for _ in 0..32 {
-        assert_eq!(
-            export(vec![live.clone(), purged.clone(), committed.clone()])
-                .await
-                .unwrap_err()
-                .code(),
-            tonic::Code::FailedPrecondition
-        );
-    }
+    let purged_key = SourceKey::new("tests".into(), "purged".into()).unwrap();
+    let committed_key = SourceKey::new("tests".into(), "committed".into()).unwrap();
+    assert_eq!(
+        handler
+            .check_purge_fences(&[&purged_key, &committed_key])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        handler
+            .check_purge_fences(&[&committed_key, &purged_key])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        export(vec![live.clone(), purged.clone(), committed.clone()])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        export(vec![live.clone(), committed.clone(), purged.clone()])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
     pool.shutdown().await;
     assert!(
         std::fs::read_dir(dir.path().join("logs"))

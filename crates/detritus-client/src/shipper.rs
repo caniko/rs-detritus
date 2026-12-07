@@ -181,7 +181,9 @@ pub enum ShipError {
 /// Ships pending crash artifacts and moves successful entries to `sent/`.
 ///
 /// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
-/// are discarded so other crashes can ship; bare `410` responses remain pending.
+/// from the upload origin are discarded so other crashes can ship; bare `410`
+/// responses or cross-origin redirects return [`ShipError::Status`] and remain
+/// pending.
 ///
 /// A filesystem lock on `spool_dir/.lock` prevents two processes from scanning
 /// the same pending directory concurrently. One spool directory per process is
@@ -255,7 +257,9 @@ async fn ship_pending_with_client(
 /// Ships pending crash artifacts using each entry's stored endpoint.
 ///
 /// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
-/// are discarded so other crashes can ship; bare `410` responses remain pending.
+/// from the upload origin are discarded so other crashes can ship; bare `410`
+/// responses or cross-origin redirects return [`ShipError::Status`] and remain
+/// pending.
 ///
 /// The caller supplies the bearer token. The token is never read from the spool;
 /// each pending entry only contributes its stored endpoint and sent-entry
@@ -476,7 +480,6 @@ async fn ship_one(
     let envelope = read_envelope(entry)?;
     match post_envelope(endpoint, token, &envelope, config, client).await? {
         PostOutcome::Gone(mut response) => {
-            const MAX_DRAIN_BYTES: usize = 4096;
             // Quarantine out of pending/ before any further await so scan
             // cancellation cannot leave an already-rejected crash blocking the spool.
             ensure_discarded_dir(discarded)?;
@@ -493,10 +496,7 @@ async fn ship_one(
             tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
             // Keep HTTP/1 reuse for small responses without holding the spool
             // lock indefinitely, even when the caller's client has no timeout.
-            if response
-                .content_length()
-                .is_some_and(|len| len <= MAX_DRAIN_BYTES as u64)
-            {
+            if should_drain_gone_body(response.content_length()) {
                 let _ = tokio::time::timeout(Duration::from_millis(250), async {
                     let mut remaining = MAX_DRAIN_BYTES;
                     while remaining > 0 {
@@ -527,6 +527,12 @@ async fn ship_one(
             Ok(UploadOutcome::Accepted)
         }
     }
+}
+
+const MAX_DRAIN_BYTES: usize = 4096;
+
+fn should_drain_gone_body(content_length: Option<u64>) -> bool {
+    content_length.is_some_and(|len| len <= MAX_DRAIN_BYTES as u64)
 }
 
 fn read_envelope(entry: &Path) -> Result<CrashEnvelope, ShipError> {

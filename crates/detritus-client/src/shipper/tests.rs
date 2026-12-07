@@ -123,6 +123,14 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     );
 }
 
+#[test]
+fn marked_410_drain_decision_requires_known_small_body() {
+    assert!(!should_drain_gone_body(None));
+    assert!(should_drain_gone_body(Some(0)));
+    assert!(should_drain_gone_body(Some(MAX_DRAIN_BYTES as u64)));
+    assert!(!should_drain_gone_body(Some(MAX_DRAIN_BYTES as u64 + 1)));
+}
+
 #[tokio::test]
 async fn stalled_marked_410_body_does_not_block_the_next_report() {
     assert_stalled_410_does_not_block("Content-Length: 100", Duration::from_secs(2)).await;
@@ -130,8 +138,7 @@ async fn stalled_marked_410_body_does_not_block_the_next_report() {
 
 #[tokio::test]
 async fn unknown_length_marked_410_is_not_drained() {
-    assert_stalled_410_does_not_block("Transfer-Encoding: chunked", Duration::from_millis(200))
-        .await;
+    assert_stalled_410_does_not_block("Transfer-Encoding: chunked", Duration::from_secs(2)).await;
 }
 
 async fn assert_stalled_410_does_not_block(framing: &str, next_upload_timeout: Duration) {

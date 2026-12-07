@@ -139,7 +139,13 @@ impl LogsHandler {
             batch.push((source, resource_logs));
         }
 
-        let checked_sources: HashSet<_> = batch.iter().map(|(source, _)| source).collect();
+        let mut checked_sources = Vec::with_capacity(batch.len());
+        let mut seen_sources = HashSet::with_capacity(batch.len());
+        for (source, _) in &batch {
+            if seen_sources.insert(source) {
+                checked_sources.push(source);
+            }
+        }
         self.check_purge_fences(&checked_sources).await?;
         for (source, _) in &batch {
             self.rate_limiter
@@ -171,7 +177,7 @@ impl LogsHandler {
         }))
     }
 
-    async fn check_purge_fences(&self, sources: &HashSet<&SourceKey>) -> Result<(), Status> {
+    async fn check_purge_fences(&self, sources: &[&SourceKey]) -> Result<(), Status> {
         let mut pending = false;
         let mut lookup_failed = false;
         for source in sources {
