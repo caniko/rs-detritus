@@ -10,7 +10,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `POST /v1/admin/purge-source` lets a scoped, purge-enabled token delete one
-  installation's logs, crash indexes, and unshared crash blobs.
+  installation's logs, crash indexes, and unshared crash blobs, and persists a
+  durable per-source write fence under `purged-sources/<sha256>/` so later log
+  exports return gRPC `FailedPrecondition` and crash uploads return HTTP
+  `410 Gone` across restarts and retention sweeps.
+- `detritusd` holds an exclusive advisory `flock` on `--data-dir` for its
+  lifetime (including in-flight blocking storage operations and graceful
+  shutdown) so two instances cannot share one storage root.
+
+### Changed
+
+- `project` and `source_id` components must now be lowercase ASCII, and UUID
+  `source_id` values must use canonical lowercase hyphenated spelling (other
+  spellings are rejected with HTTP `400` / gRPC `InvalidArgument`). Startup
+  rejects existing uppercase or non-ASCII project and non-UUID source
+  directories under `logs/` and `crashes/by-source/` (legacy uppercase or
+  unhyphenated UUID source directories remain loadable so canonical purges can
+  delete them); see `docs/src/deployment/operations.md` for offline migration
+  steps covering directories, spools, producer configs, token scopes, and
+  `[[schema]]` entries.
+- `detritus-client`'s crash shipper now quarantines and discards pending
+  entries rejected with HTTP `410 Gone` so a permanently fenced crash does not
+  block subsequent reports in the same spool.
 
 ### Fixed
 
