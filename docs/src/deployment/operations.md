@@ -35,12 +35,6 @@ project = "my-app"
 source_prefix = "my-app/"
 can_purge = true
 
-[[token]]
-id = "rs-modde-prod"
-secret = "$argon2id$v=19$m=19456,t=2,p=1$..."
-project = "rs-modde"
-source_prefix = "rs-modde/"
-
 [rate_limit]
 logs_per_minute = 1000
 logs_burst = 200
@@ -104,9 +98,10 @@ Enable deletion with `can_purge = true` on a dedicated `[[token]]` entry
 Block `/v1/admin/*` at public ingress (including Caddy). Expose purge only
 through a private operator path.
 
-Send `POST /v1/admin/purge-source` with a dedicated purge-enabled token scoped to
-that project (`Authorization: Bearer <token>`, e.g. `my-app-purge` above),
-`Content-Type: application/json`, and a body such as:
+Send `POST /v1/admin/purge-source` with the bearer secret associated with a
+dedicated purge-enabled token ID scoped to that project (`Authorization: Bearer
+<secret>` for the `my-app-purge` entry above; generate distinct bearer secrets
+for ingestion and purge), `Content-Type: application/json`, and a body such as:
 
 ```json
 { "project": "my-app", "install_id": "11111111-1111-1111-1111-111111111111" }

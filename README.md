@@ -43,13 +43,14 @@ cargo install detritus-server    # build from crates.io
 ## CI
 
 - [CI status](https://github.com/caniko/rs-detritus/actions/workflows/ci.yaml)
-- Every branch push and PR triggers the CI workflow; its path classifier runs
-  aggregate tests and per-crate coverage when code, Cargo/Nix files, or
-  `README.md` change (changes limited to other root Markdown files can skip
-  aggregate test and coverage jobs). Full runs check formatting, Nix flake
-  checks, all-feature and no-default-feature tests/Clippy, warning-free docs,
-  Rust 1.88 compatibility, dependency policy, and per-crate coverage (including
-  isolated features and HTML/JSON reports).
+- Every branch push and PR triggers the `CI` workflow; its path classifier runs
+  aggregate checks when code, Cargo/Nix files, or `README.md` change (changes
+  limited to other root Markdown files can skip the aggregate `CI` jobs). Full
+  `CI` runs check formatting, Nix flake checks, all-feature and
+  no-default-feature tests/Clippy, warning-free docs, Rust 1.88 compatibility,
+  and dependency policy. The separate
+  [coverage workflow](.github/workflows/coverage.yaml) still runs and supplies
+  the per-crate coverage gate, isolated feature checks, and HTML/JSON reports.
 - Signed `X.Y.Z` tags publish to crates.io in dependency order using the
   `CRATES_IO_API_TOKEN` secret in the `simit-crates-io` GitHub Actions
   environment (restricted to the protected `trunk` branch). CI verifies and dry-runs each
