@@ -10,7 +10,7 @@ detritus is a lightweight crash and log receiver for small Rust projects.
 
 The v1 endpoints:
 
-- `/v1/logs`: OTLP/gRPC via `opentelemetry.proto.collector.logs.v1.LogsService.Export`.
+- `/opentelemetry.proto.collector.logs.v1.LogsService/Export`: OTLP/gRPC log export.
 - `/v1/crashes`: HTTP/2 multipart upload with JSON metadata and a binary crash artifact.
 - `POST /v1/admin/purge-source` deletes one installation's data with a
   [scoped, purge-enabled bearer token](docs/src/deployment/operations.md#purging-a-source).
@@ -23,9 +23,10 @@ The v1 endpoints:
 
 ## Install
 
-Every release ships `detritusd` archives alongside crates.io packages: static
-musl for x86_64/aarch64 Linux and native for Apple Silicon macOS. Use
-`cargo binstall` to skip compilation:
+Releases can ship prebuilt `detritusd` archives alongside crates.io packages:
+static musl for x86_64/aarch64 Linux and native for Apple Silicon macOS. Use
+`cargo binstall` to skip compilation when the matching release has a prebuilt
+archive:
 
 ```sh
 cargo binstall detritus-server   # prebuilt archive from the matching release
@@ -47,7 +48,8 @@ cargo install detritus-server    # build from crates.io
   compatibility, dependency policy, and per-crate coverage. Coverage also
   checks isolated features and uploads HTML/JSON reports.
 - Signed `X.Y.Z` tags publish to crates.io in dependency order using the
-  `CRATES_IO_API_TOKEN` GitHub Actions secret. CI verifies and dry-runs each
+  `CRATES_IO_API_TOKEN` secret in the `simit-crates-io` GitHub Actions
+  environment (restricted to the protected `trunk` branch). CI verifies and dry-runs each
   archive before upload.
 - Release procedure: [RELEASING.md](RELEASING.md)
 

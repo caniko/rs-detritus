@@ -62,8 +62,8 @@ Prometheus metrics, authentication, rate limiting, and a retention janitor.
 
 Ingestion requests require a bearer token except at `/healthz` and `/metrics`.
 `load_security_config` reads TOML entries with Argon2 encoded hashes, project
-names, and canonical source prefixes. The server compares source components
-in constant time when checking tokens.
+names, and canonical source prefixes. Each token scopes writes to its matching
+project and canonical source prefix.
 
 ## Storage
 

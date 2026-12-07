@@ -56,6 +56,20 @@ in {
   };
 
   canix.presets.services.caddy.routes = [
+    {
+      match = [
+        {
+          host = [ hostname ];
+          path = [ "/v1/admin/*" ];
+        }
+      ];
+      handle = [
+        {
+          handler = "static_response";
+          status_code = "403";
+        }
+      ];
+    }
     (lib.recursiveUpdate
       (config.canix.presets.services.caddy.mkReverseProxyRoute {
         inherit hostname;
@@ -68,7 +82,7 @@ in {
             handler = "reverse_proxy";
             transport = {
               protocol = "http";
-              versions = ["h2c" "2"];
+              versions = [ "h2c" "2" ];
             };
             upstreams = [
               { dial = "${bindAddr}:${toString bindPort}"; }
@@ -80,7 +94,10 @@ in {
 }
 ```
 
-Use `h2c` upstream so `tonic` can serve gRPC over cleartext loopback.
+Block `/v1/admin/*` on the public reverse proxy before forwarding traffic, and
+use private operator ingress for source purges as described in
+[Operations](operations.md#purging-a-source). Use `h2c` upstream so `tonic` can
+serve gRPC over cleartext loopback.
 
 ## Body Size And Timeouts
 

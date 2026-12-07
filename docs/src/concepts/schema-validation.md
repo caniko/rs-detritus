@@ -30,12 +30,17 @@ Schema paths are relative to the token file's directory, not the working directo
 ## Validation Behavior
 
 At startup, the server loads and compiles all declared schemas into a
-process-wide registry. It validates:
+process-wide registry. Schemas validate normalized shapes rather than raw wire
+payloads:
 
-- crash upload `metadata` JSON against the project's `crash_metadata` schema
-- each OTLP `ResourceLogs` payload against the project's `log_attributes` schema
+- crash uploads validate the parsed, reserialized `metadata` JSON against the
+  project's `crash_metadata` schema
+- each OTLP `ResourceLogs` entry validates a normalized
+  `{ "resource": ..., "scopes": [{ "name": ..., "attributes": ... }] }` object
+  (without individual log records) against the project's `log_attributes` schema
 
-Without a schema for the `(project, kind)` pair, the request is accepted.
+Without a schema for the `(project, kind)` pair, schema validation is skipped
+(other authentication, size, and parsing checks still apply).
 
 ## Shared references and format policy
 

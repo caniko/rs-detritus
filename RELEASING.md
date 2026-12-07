@@ -11,9 +11,11 @@ attaches prebuilt binaries.
 
 - Check that the crates.io account behind `CRATES_IO_API_TOKEN` owns all three
   crates with `cargo owner --list <crate>`.
-- Store `CRATES_IO_API_TOKEN` in the repository's GitHub Actions secrets. Supply
-  the existing credential via stdin or the secret manager, never in a commit or
-  command-line argument.
+- Store `CRATES_IO_API_TOKEN` as a GitHub Actions **environment secret** in the
+  `simit-crates-io` environment restricted to the protected `trunk` branch (the
+  trusted publisher forbids repository- and organization-level publishing
+  credentials). Supply the existing credential via stdin or the secret manager,
+  never in a commit or command-line argument.
 - Set the `SIMIT_PUBLISHER_REVISION` repository variable to the trusted
   publisher's immutable Simit commit. Without it, publish jobs stop
   at the "Require independently qualified publisher engine" step.
@@ -96,8 +98,9 @@ git push origin X.Y.Z
 The publisher verifies the tag against the pinned maintainer key and checks
 that Cargo versions match. It runs required gates before any upload, packages
 and dry-runs each crate before uploading it, and holds dependent jobs until
-prerequisites appear on crates.io. Publish runs are serial and never cancelled
-mid-upload.
+prerequisites appear on crates.io. Crate uploads run in dependency order within
+a release, and newer runs do not automatically cancel an in-progress run in the
+same concurrency group.
 
 The same tag builds `release-bundle` on `x86_64-linux` and `aarch64-darwin` and
 attaches static musl Linux archives, the Apple Silicon macOS archive,
@@ -123,12 +126,14 @@ status before calling the docs release complete.
 
 ## Recovery
 
-- After fixing a workflow or transient failure, rerun failed jobs or dispatch
-  `publish-workspace.yaml` at the same signed tag. The publisher accepts
-  already-published versions only if archive checksums match the intended
-  release. The trusted publisher follows the build, so rerun
+- After fixing a workflow or transient failure, rerun failed jobs on the
+  original signed-tag `publish-workspace.yaml` run (`publish-workspace.yaml`
+  triggers on tag pushes only and cannot be manually dispatched). The publisher
+  accepts already-published versions only if archive checksums match the
+  intended release. The trusted publisher follows the build, so rerun
   `publish-workspace.yaml`; rerun `release.yml` for its own failures.
 - Never move a published tag. If a release ships broken code, prepare a new
   version. Consider consumers before yanking a broken version.
-- If the token expires or is revoked, rotate the GitHub Actions secret from
-  its authoritative credential source, then rerun the failed publication.
+- If the token expires or is revoked, rotate `CRATES_IO_API_TOKEN` in the
+  `simit-crates-io` environment (restricted to the protected `trunk` branch)
+  from its authoritative credential source, then rerun the failed publication.
