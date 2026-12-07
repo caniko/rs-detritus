@@ -23,7 +23,7 @@ use crate::{
     auth::TokenContext,
     schemas::{SchemaError, SchemaKind},
     server::AppState,
-    storage::{SourceKey, StorageError, StoragePaths, sync_directory},
+    storage::{LockedTempDir, SourceKey, StorageError, StoragePaths, sync_directory},
 };
 
 const METADATA_MAX_BYTES: u64 = 64 * 1024;
@@ -146,13 +146,7 @@ async fn crashes_inner(
     // Read the request into private staging before taking the maintenance lock
     // so slow uploads cannot block purges or retention sweeps.
     let tmp = state.storage.tmp_dir();
-    let staging = state
-        .storage
-        .run_blocking(move || {
-            std::fs::create_dir_all(&tmp)?;
-            tempfile::tempdir_in(tmp)
-        })
-        .await?;
+    let staging = state.storage.create_temp_dir_in(tmp).await?;
     let mut dump = None;
     let mut attachments = Vec::new();
 
@@ -372,7 +366,7 @@ async fn finalize_blob(
 
 async fn write_index(
     storage: &StoragePaths,
-    staging: tempfile::TempDir,
+    staging: LockedTempDir,
     source: &SourceKey,
     metadata: CrashMetadata,
     dump: &BlobPointer,

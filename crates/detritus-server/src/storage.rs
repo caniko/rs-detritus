@@ -50,6 +50,19 @@ impl SourceKey {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LockedTempDir {
+    // Field order guarantees TempDir cleanup finishes before the flock drops.
+    dir: tempfile::TempDir,
+    _root_lock: Option<Arc<std::fs::File>>,
+}
+
+impl LockedTempDir {
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
 #[doc(hidden)]
 /// Hidden storage path helper used by integration tests.
 #[derive(Debug, Clone)]
@@ -101,6 +114,21 @@ impl StoragePaths {
     pub(crate) async fn sync_dir(&self, path: &Path) -> io::Result<()> {
         let path = path.to_owned();
         self.run_blocking(move || sync_directory(&path)).await
+    }
+
+    pub(crate) async fn create_temp_dir_in(&self, parent: PathBuf) -> io::Result<LockedTempDir> {
+        let lock = self.root_lock.clone();
+        let dir = self
+            .run_blocking(move || {
+                std::fs::create_dir_all(&parent)?;
+                let dir = tempfile::tempdir_in(parent)?;
+                Ok(LockedTempDir {
+                    dir,
+                    _root_lock: lock,
+                })
+            })
+            .await?;
+        Ok(dir)
     }
 
     /// Returns the storage root directory.
@@ -159,9 +187,16 @@ impl StoragePaths {
         for dir in [self.data_dir.join("logs"), self.indexes_dir()] {
             probe(&dir)?;
             for project in std::fs::read_dir(dir)? {
-                let path = project?.path();
+                let project = project?;
+                ensure_ascii_dir_name(&project.file_name(), "project")?;
+                let path = project.path();
                 check_storage_dir(&path, &root)?;
                 probe(&path)?;
+                for source in std::fs::read_dir(&path)? {
+                    let source = source?;
+                    ensure_ascii_dir_name(&source.file_name(), "source")?;
+                    check_storage_dir(&source.path(), &root)?;
+                }
             }
         }
         Ok(())
@@ -467,6 +502,19 @@ fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
+fn ensure_ascii_dir_name(name: &std::ffi::OsStr, kind: &str) -> io::Result<()> {
+    if name.to_str().is_some_and(str::is_ascii) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "non-ASCII {kind} directory in storage root; rename or remove it offline before starting"
+            ),
+        ))
+    }
+}
+
 struct ProbeGuard<'a> {
     path: Option<&'a Path>,
 }
@@ -682,6 +730,30 @@ mod tests {
         // A leading/embedded dot is fine; only `.`/`..`/separators are rejected.
         validate_component("project", "my.app").expect("dots inside a name are allowed");
         validate_component("project", ".hidden").expect("a leading dot is allowed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn verify_case_sensitive_rejects_legacy_non_ascii_directories() {
+        // U+212A (Kelvin sign) canonically decomposes to ASCII 'K' on APFS.
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+        let legacy_project = root.path().join("logs").join("\u{212a}");
+        std::fs::create_dir(&legacy_project).unwrap();
+        let error = storage
+            .verify_case_sensitive()
+            .expect_err("non-ASCII project dir must fail startup");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir(&legacy_project).unwrap();
+
+        let legacy_source = root.path().join("logs").join("detritus").join("\u{212a}");
+        std::fs::create_dir_all(&legacy_source).unwrap();
+        let error = storage
+            .verify_case_sensitive()
+            .expect_err("non-ASCII source dir must fail startup");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

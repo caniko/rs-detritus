@@ -233,7 +233,7 @@ async fn ship_pending_with_client(
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
     let discarded = spool_dir.join("discarded");
-    cleanup_discarded(&discarded)?;
+    cleanup_discarded(&discarded);
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
     cleanup_sent(&sent, DEFAULT_SENT_RETENTION_DAYS)?;
@@ -318,7 +318,7 @@ async fn ship_stored_with_client(
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
     let discarded = spool_dir.join("discarded");
-    cleanup_discarded(&discarded)?;
+    cleanup_discarded(&discarded);
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
 
@@ -352,28 +352,69 @@ fn pending_entries(pending: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-fn cleanup_discarded(discarded: &Path) -> io::Result<()> {
+fn cleanup_discarded(discarded: &Path) {
     match fs::symlink_metadata(discarded) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(io::Error::other("discarded spool path is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let entries = fs::read_dir(discarded)?;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
+        Ok(_) => {
+            tracing::warn!(
+                path = %discarded.display(),
+                "discarded spool path is not a directory; skipping residue cleanup"
+            );
+            return;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %discarded.display(),
+                "could not inspect discarded spool directory; will retry later"
+            );
+            return;
         }
     }
-    Ok(())
+    let entries = match fs::read_dir(discarded) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %discarded.display(),
+                "could not read discarded spool directory; will retry later"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, "could not read discarded spool entry; will retry later");
+                continue;
+            }
+        };
+        let path = entry.path();
+        let remove = match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = remove {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "could not remove quarantined crash residue; will retry later"
+            );
+        }
+    }
 }
 
 enum UploadOutcome {
     Accepted,
     Gone,
+}
+
+enum PostOutcome {
+    Accepted,
+    Gone(reqwest::Response),
 }
 
 async fn ship_one(
@@ -386,25 +427,47 @@ async fn ship_one(
     client: &reqwest::Client,
 ) -> Result<UploadOutcome, ShipError> {
     let envelope = read_envelope(entry)?;
-    let outcome = post_envelope(endpoint, token, &envelope, config, client).await?;
-    if matches!(outcome, UploadOutcome::Gone) {
-        fs::create_dir_all(discarded)?;
-        let destination = discarded.join(uuid::Uuid::new_v4().to_string());
-        fs::rename(entry, &destination)?;
-        fs::remove_dir_all(destination)?;
-        tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
-        return Ok(outcome);
+    match post_envelope(endpoint, token, &envelope, config, client).await? {
+        PostOutcome::Gone(mut response) => {
+            // Quarantine out of pending/ before any further await so scan
+            // cancellation cannot leave an already-rejected crash blocking the spool.
+            fs::create_dir_all(discarded)?;
+            let destination = discarded.join(uuid::Uuid::new_v4().to_string());
+            fs::rename(entry, &destination)?;
+            if let Err(error) = fs::remove_dir_all(&destination) {
+                tracing::warn!(
+                    %error,
+                    path = %destination.display(),
+                    "failed to delete quarantined 410 entry; will retry on next scan"
+                );
+            }
+            tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
+            // Best-effort drain after retirement so HTTP/1 connections can still be reused.
+            loop {
+                match response.chunk().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::debug!(%error, "could not drain 410 Gone response");
+                        break;
+                    }
+                }
+            }
+            Ok(UploadOutcome::Gone)
+        }
+        PostOutcome::Accepted => {
+            let destination = sent.join(
+                entry
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("pending entry has no file name"))?,
+            );
+            if destination.exists() {
+                fs::remove_dir_all(&destination)?;
+            }
+            fs::rename(entry, destination)?;
+            Ok(UploadOutcome::Accepted)
+        }
     }
-    let destination = sent.join(
-        entry
-            .file_name()
-            .ok_or_else(|| io::Error::other("pending entry has no file name"))?,
-    );
-    if destination.exists() {
-        fs::remove_dir_all(&destination)?;
-    }
-    fs::rename(entry, destination)?;
-    Ok(outcome)
 }
 
 fn read_envelope(entry: &Path) -> Result<CrashEnvelope, ShipError> {
@@ -444,7 +507,7 @@ async fn post_envelope(
     envelope: &CrashEnvelope,
     config: &ShipConfig,
     client: &reqwest::Client,
-) -> Result<UploadOutcome, ShipError> {
+) -> Result<PostOutcome, ShipError> {
     install_default_crypto_provider();
 
     // Build a locally-owned envelope with compressed bytes plus the matching
@@ -511,29 +574,16 @@ async fn post_envelope(
         .send()
         .await?;
     let status = response.status();
-    let outcome = if status.is_success() {
-        UploadOutcome::Accepted
-    } else if status == reqwest::StatusCode::GONE {
-        UploadOutcome::Gone
-    } else {
+    if status == reqwest::StatusCode::GONE {
+        return Ok(PostOutcome::Gone(response));
+    }
+    if !status.is_success() {
         return Err(ShipError::Status(status));
-    };
+    }
     // HTTP/1 connections return to the pool only after the body is consumed.
     // Stream and discard it to keep memory bounded.
-    loop {
-        match response.chunk().await {
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            // The final status already fenced this entry, even if the body
-            // cannot be read. Dropping the response closes the connection.
-            Err(error) if matches!(outcome, UploadOutcome::Gone) => {
-                tracing::debug!(%error, "could not drain 410 Gone response");
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(outcome)
+    while response.chunk().await?.is_some() {}
+    Ok(PostOutcome::Accepted)
 }
 
 fn crash_url(endpoint: &Url) -> Url {

@@ -52,7 +52,9 @@ case-sensitive Unix filesystem that supports directory `fsync`. On macOS, use
 a case-sensitive APFS volume. The server holds an exclusive advisory lock on
 the data directory itself until shutdown finishes. Both `project` and
 `source_id` path components must be ASCII; UUID source IDs must be lowercase
-and hyphenated.
+and hyphenated. Startup rejects existing non-ASCII project or source
+directories under `logs/` or `crashes/by-source/`; rename or remove them
+offline before upgrading.
 
 To create `--data-dir` at startup, the server needs a readable, writable,
 searchable parent directory that already exists. A pre-provisioned data
