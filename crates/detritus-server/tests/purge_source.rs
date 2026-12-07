@@ -185,10 +185,13 @@ async fn purge_counts_canonical_and_legacy_uuid_directories() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
     let canonical = "abcdef01-2345-6789-abcd-ef0123456789";
+    // Seed uppercase first with distinct filenames so case-insensitive APFS
+    // keeps an uppercase directory name while preserving all three files and
+    // verifying matching_source_dirs does not double-count shared inodes.
     let spellings = [
-        canonical,
-        "ABCDEF01-2345-6789-ABCD-EF0123456789",
-        "abcdef0123456789abcdef0123456789",
+        ("upper", "ABCDEF01-2345-6789-ABCD-EF0123456789"),
+        ("simple", "abcdef0123456789abcdef0123456789"),
+        ("canonical", canonical),
     ];
     let dump = "ab".repeat(32);
     let shared = "cd".repeat(32);
@@ -199,9 +202,17 @@ async fn purge_counts_canonical_and_legacy_uuid_directories() {
     let logs = |source| root.join(format!("logs/{PROJECT}/{source}"));
     let indexes = |source| root.join(format!("crashes/by-source/{PROJECT}/{source}"));
     let index = json!({"dump": {"sha256": dump}, "attachments": [{"sha256": shared}]}).to_string();
-    for source in spellings {
-        write(&logs(source).join("records.ndjson"), source.as_bytes()).await;
-        write(&indexes(source).join("crash.json"), index.as_bytes()).await;
+    for (tag, source) in spellings {
+        write(
+            &logs(source).join(format!("{tag}.ndjson")),
+            source.as_bytes(),
+        )
+        .await;
+        write(
+            &indexes(source).join(format!("{tag}.json")),
+            index.as_bytes(),
+        )
+        .await;
     }
     let surviving_index = indexes(B).join("survivor.json");
     write(
@@ -212,14 +223,14 @@ async fn purge_counts_canonical_and_legacy_uuid_directories() {
 
     let bytes = spellings
         .iter()
-        .map(|name| name.len() + index.len())
+        .map(|(_, name)| name.len() + index.len())
         .sum::<usize>()
         + b"private".len();
     assert_eq!(
         server.purge_ok(canonical).await,
         json!({"logs_deleted": 3, "indexes_deleted": 3, "blobs_deleted": 1, "bytes_freed": bytes}),
     );
-    for source in spellings {
+    for (_, source) in spellings {
         assert!(!logs(source).exists());
         assert!(!indexes(source).exists());
     }

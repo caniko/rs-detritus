@@ -18,10 +18,12 @@ filesystem that supports directory `fsync` and takes an exclusive advisory lock
 on the data directory itself. The parent must already exist.
 
 `project` and `source_id` path components must be lowercase ASCII, and UUID
-`source_id` values must use canonical lowercase hyphenated spelling. Because all
-storage paths are lowercase ASCII, distinct sources cannot alias across
-case-insensitive or normalization-insensitive filesystems (including standard
-macOS APFS volumes).
+`source_id` values must use canonical lowercase hyphenated spelling. Because
+source-identifying directory components (along with hex blob and fence names)
+are lowercase ASCII, distinct sources cannot alias across case-insensitive or
+normalization-insensitive filesystems (including standard macOS APFS volumes);
+crash index filenames themselves keep fixed UTC timestamps containing literal
+`T` and `Z`.
 
 ## Logs
 
