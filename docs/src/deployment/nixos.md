@@ -1,10 +1,9 @@
 # NixOS Module
 
-The flake exports a NixOS module for running `detritusd` in either a single-instance shorthand mode or an explicit multi-instance mode.
+Run `detritusd` with the flake's NixOS module using single-instance shorthand
+or explicit instances.
 
 ## Flake Outputs
-
-The repository exports:
 
 ```text
 packages.<system>.detritus
@@ -17,8 +16,6 @@ nixosConfigurations.detritus-multi-test-vm
 
 ## Single-Instance Shorthand
 
-The existing shorthand interface is:
-
 ```nix
 services.detritus = {
   enable = true;
@@ -29,7 +26,8 @@ services.detritus = {
 };
 ```
 
-This produces a single `detritus.service` unit and keeps the historic `detritus:detritus` runtime identity.
+The shorthand creates one `detritus.service` unit and keeps the
+`detritus:detritus` runtime identity.
 
 ## Multi-Instance Mode
 
@@ -63,26 +61,24 @@ Each explicit instance produces its own:
 
 ## Important Guards
 
-The module enforces several safety checks at evaluation time:
+To prevent silent data orphaning and port collisions during upgrades, evaluation
+enforces these rules:
 
 - you cannot mix the top-level shorthand with `services.detritus.instances`
 - `dataDir` must be listed in `knownDataDirs`
 - explicit instances may not share the same `dataDir`
 - explicit instances may not bind the same TCP port
 
-These guards exist to prevent silent data orphaning and port collisions during upgrades.
-
 ## Schema Files
 
-Each instance optionally accepts `schemaDir`.
-
-When set, the module:
-
-- grants the service read-only access to that path
-- expects schema file references in `tokensConfig` to resolve inside that directory tree
+If you set an instance's `schemaDir`, the module grants the service read-only
+access to it and expects schema references in `tokensConfig` to resolve inside
+that tree.
 
 ## Runtime Contract
 
-The systemd unit refuses to start if `tokensConfig` is not mode `0400` and owned by the configured service user and group.
+The systemd unit starts only if `tokensConfig` has mode `0400` and the
+configured service user and group own it.
 
-By default the service stores persistent data in `/var/lib/detritus` for the shorthand mode and `/var/lib/detritus-<name>` for explicit instances.
+Persistent data defaults to `/var/lib/detritus` in shorthand mode and
+`/var/lib/detritus-<name>` for explicit instances.
