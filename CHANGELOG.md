@@ -33,9 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remain loadable so canonical purges can delete them); see
   `docs/src/deployment/operations.md` for offline migration steps covering
   directories, spools, producer configs, token scopes, and `[[schema]]` entries.
-- `detritus-client`'s crash shipper now quarantines and discards pending
-  entries rejected with HTTP `410 Gone` so a permanently fenced crash does not
-  block subsequent reports in the same spool.
+- `detritus-client`'s crash shipper now quarantines (`discarded/detritus-fenced-<uuid>`)
+  and discards pending entries rejected with HTTP `410 Gone` carrying
+  `x-detritus-error: source_purged` so a permanently fenced crash does not
+  block subsequent reports in the same spool; bare `410` responses remain
+  pending and abort the scan.
 
 ### Fixed
 

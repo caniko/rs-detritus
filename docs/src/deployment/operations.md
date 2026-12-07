@@ -49,13 +49,17 @@ Every request except `/healthz` and `/metrics` requires `Authorization: Bearer <
 Run only one `detritusd` instance per `--data-dir`. Startup requires a Unix
 filesystem that supports directory `fsync` (both Linux filesystems and standard
 macOS APFS volumes are supported). The server holds an exclusive advisory lock
-on the data directory itself until shutdown finishes. Both `project` and
-`source_id` path components must be lowercase ASCII; UUID source IDs must be
-lowercase and hyphenated. Startup rejects existing uppercase or non-ASCII
-project or non-UUID source directories under `logs/` or `crashes/by-source/`;
-rename or remove them offline before upgrading (legacy uppercase or unhyphenated
-UUID source directories are accepted so purging the canonical lowercase UUID
-can delete them).
+on the data directory itself until shutdown finishes. Every checked storage
+directory (`logs/`, `crashes/`, `crashes/by-hash/`, `crashes/by-source/`,
+`purged-sources/`, `tmp/`, and existing project and source subdirectories) must
+be a real non-symlink directory on the same filesystem as `--data-dir`; a
+symlink or separate mount (such as mounting `logs/` on another volume) fails
+startup. Both `project` and `source_id` path components must be lowercase
+ASCII; UUID source IDs must be lowercase and hyphenated. Startup rejects
+existing uppercase or non-ASCII project or non-UUID source directories under
+`logs/` or `crashes/by-source/`; rename or remove them offline before upgrading
+(legacy uppercase or unhyphenated UUID source directories are accepted so
+purging the canonical lowercase UUID can delete them).
 
 Renaming directories on disk does not rewrite producer configurations, token
 scopes, `[[schema]]` registrations, or pending client crash spools. Before
@@ -141,8 +145,12 @@ for ingestion and purge), `Content-Type: application/json`, and a body such as:
 The server permanently fences the exact `(project, install_id)` before draining
 its log writer or deleting data. The fence survives restarts and retention
 sweeps. Later log exports return gRPC `FailedPrecondition`; crash uploads that
-have not yet been published when the fence is set return HTTP `410 Gone`, even
-if they started before the purge.
+have not yet been published when the fence is set return HTTP `410 Gone` with
+`x-detritus-error: source_purged`, even if they started before the purge. Do
+not roll back to a pre-fence `detritusd` release while purged producers or
+spooled logs/crashes can still replay: older binaries ignore `purged-sources/`
+markers and will re-ingest purged sources; stop affected producers and prevent
+replay before any rollback.
 
 To clear a mistaken fence, stop the server, remove its empty
 `purged-sources/<sha256>/` directory, then restart. The digest is the lowercase
@@ -152,12 +160,14 @@ Preserve empty directories when backing up and restoring the data directory.
 
 Before deleting files, the server closes the source's log writer and checks
 crash references. An unreadable or unparseable index needed for that check
-returns `500` without deleting the source's files; the fence stays in place and
-retention keeps any remaining crash indexes until the error is fixed and the
-purge is retried. Logs-only purges skip other sources' indexes. Dumps and
-attachments referenced only by the target source are removed before its crash
-indexes. Purging a UUID also removes logs and crash indexes filed under older
-spellings of that UUID in the same project.
+returns `500` without deleting the source's files. If a storage failure occurs
+mid-deletion (returning `500` after some files or blobs were already removed),
+the fence stays in place and retention keeps any remaining crash indexes for
+recovery; fix the storage error or repair the unreadable index and retry the
+exact same `POST /v1/admin/purge-source` request. Logs-only purges skip other
+sources' indexes. Dumps and attachments referenced only by the target source
+are removed before its crash indexes. Purging a UUID also removes logs and
+crash indexes filed under older spellings of that UUID in the same project.
 
 Purge does not sweep staging files left in `tmp/` by an abrupt crash.
 

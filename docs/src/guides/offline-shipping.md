@@ -54,14 +54,18 @@ let shipped = shipper.ship_using_stored_config("/var/lib/my-app/detritus").await
 The default connect timeout is 10 seconds, the read timeout is 30 seconds, and
 the total request timeout is 60 seconds. Failed or timed-out uploads remain in
 `pending/` and abort the scan — with one explicit exception: when the server
-returns `410 Gone` (indicating a permanently purged and fenced source), the
-shipper atomically quarantines the entry out of `pending/` into `discarded/`
-(a quarantine failure aborts the scan). After quarantine succeeds, deleting the
-quarantined entry is best-effort (deletion errors are logged and residue is
-retried on the next scan); the entry is neither moved to `sent/` nor counted as
-shipped, and the current scan continues with any remaining pending crashes.
-Default HTTP-level retries are disabled: the spool controls replay, and a single
-upload attempt should not create multiple crash indexes.
+returns `410 Gone` with the `x-detritus-error: source_purged` header
+(indicating a permanently purged and fenced source; bare `410` responses
+without that marker remain in `pending/` and abort the scan), the shipper
+atomically quarantines the entry out of `pending/` into a shipper-owned
+`discarded/detritus-fenced-<uuid>` directory (a quarantine failure aborts the
+scan). After quarantine succeeds, deleting that entry is best-effort (deletion
+errors are logged and `detritus-fenced-*` residue is retried on the next scan
+without touching unrelated files in `discarded/`); the entry is neither moved
+to `sent/` nor counted as shipped, and the current scan continues with any
+remaining pending crashes. Default HTTP-level retries are disabled: the spool
+controls replay, and a single upload attempt should not create multiple crash
+indexes.
 
 For a private CA, mutual TLS, a proxy, or different timeouts, configure a
 [Reqwest client](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html)

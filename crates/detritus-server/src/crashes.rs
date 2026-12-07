@@ -27,6 +27,8 @@ use crate::{
 };
 
 const METADATA_MAX_BYTES: u64 = 64 * 1024;
+const ERROR_HEADER_NAME: &str = "x-detritus-error";
+const SOURCE_PURGED_ERROR_MARKER: &str = "source_purged";
 
 #[cfg(test)]
 mod tests;
@@ -458,13 +460,23 @@ impl CrashError {
 impl IntoResponse for CrashError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let purged = matches!(self, Self::SourcePurged);
         let body = Json(json!({
             "error": {
                 "code": status.as_u16(),
                 "message": self.to_string(),
             }
         }));
-        (status, body).into_response()
+        if purged {
+            (
+                status,
+                [(ERROR_HEADER_NAME, SOURCE_PURGED_ERROR_MARKER)],
+                body,
+            )
+                .into_response()
+        } else {
+            (status, body).into_response()
+        }
     }
 }
 

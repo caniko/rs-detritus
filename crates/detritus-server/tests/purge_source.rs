@@ -395,6 +395,13 @@ async fn assert_ingest_fenced(server: &TestServer) {
     let crash = server.crash(CRASH_SOURCE).await;
     assert_eq!(crash.status(), StatusCode::GONE);
     assert_eq!(
+        crash
+            .headers()
+            .get("x-detritus-error")
+            .and_then(|value| value.to_str().ok()),
+        Some("source_purged")
+    );
+    assert_eq!(
         crash.json::<Value>().await.unwrap(),
         json!({"error": {"code": 410, "message": "source has been purged"}})
     );

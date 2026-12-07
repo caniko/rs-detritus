@@ -11,7 +11,11 @@
   tmp/
 ```
 
-`<source-id>` is the `SourceId.install_id` UUID. Project, platform, version, and install ID are still preserved inside crash metadata and the required OTLP resource attributes.
+For crash uploads, `<source-id>` is the `SourceId.install_id` UUID (normalized
+to canonical lowercase hyphenated form). OTLP log exports and
+`POST /v1/admin/purge-source` also accept raw lowercase ASCII non-UUID
+`source_id` strings. Project, platform, version, and install ID are still
+preserved inside crash metadata and the required OTLP resource attributes.
 
 Each `--data-dir` belongs to one running server. `detritusd` requires a Unix
 filesystem that supports directory `fsync` and takes an exclusive advisory lock

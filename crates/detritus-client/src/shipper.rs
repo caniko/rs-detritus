@@ -179,7 +179,9 @@ pub enum ShipError {
 }
 
 /// Ships pending crash artifacts and moves successful entries to `sent/`.
-/// Entries rejected with `410 Gone` are discarded so other crashes can ship.
+///
+/// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
+/// are discarded so other crashes can ship; bare `410` responses remain pending.
 ///
 /// A filesystem lock on `spool_dir/.lock` prevents two processes from scanning
 /// the same pending directory concurrently. One spool directory per process is
@@ -208,8 +210,8 @@ pub async fn ship_pending_crashes(
 /// stored metadata cannot be parsed, [`ShipError::Protocol`] if multipart
 /// encoding fails, [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if the upload request fails, or
-/// [`ShipError::Status`] if the server rejects an upload with a status other
-/// than `410 Gone`.
+/// [`ShipError::Status`] if the server rejects an upload without the
+/// `410 Gone` + `x-detritus-error: source_purged` fence marker.
 pub async fn ship_pending_crashes_with_config(
     spool_dir: impl AsRef<Path>,
     endpoint: Url,
@@ -251,7 +253,9 @@ async fn ship_pending_with_client(
 }
 
 /// Ships pending crash artifacts using each entry's stored endpoint.
-/// Entries rejected with `410 Gone` are discarded so other crashes can ship.
+///
+/// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
+/// are discarded so other crashes can ship; bare `410` responses remain pending.
 ///
 /// The caller supplies the bearer token. The token is never read from the spool;
 /// each pending entry only contributes its stored endpoint and sent-entry
@@ -269,8 +273,8 @@ async fn ship_pending_with_client(
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload with a status other than `410 Gone`. The first
-/// error aborts the run.
+/// the server rejects an upload without the `410 Gone` +
+/// `x-detritus-error: source_purged` fence marker. The first error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -295,8 +299,8 @@ pub async fn ship_pending_crashes_using_stored_config(
 /// [`ShipError::MissingStoredConfig`] if a pending entry lacks a usable
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload with a status other than `410 Gone`. The first
-/// error aborts the run.
+/// the server rejects an upload without the `410 Gone` +
+/// `x-detritus-error: source_purged` fence marker. The first error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config_with_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -352,6 +356,16 @@ fn pending_entries(pending: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+const DETRITUS_ERROR_HEADER: &str = "x-detritus-error";
+const SOURCE_PURGED_MARKER: &str = "source_purged";
+const QUARANTINE_PREFIX: &str = "detritus-fenced-";
+
+fn is_shipper_quarantine_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|value| value.strip_prefix(QUARANTINE_PREFIX))
+        .is_some_and(|suffix| uuid::Uuid::try_parse(suffix).is_ok())
+}
+
 fn cleanup_discarded(discarded: &Path) {
     match fs::symlink_metadata(discarded) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -391,10 +405,13 @@ fn cleanup_discarded(discarded: &Path) {
                 continue;
             }
         };
+        if !is_shipper_quarantine_name(&entry.file_name()) {
+            continue;
+        }
         let path = entry.path();
         let remove = match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => fs::remove_dir_all(&path),
-            Ok(_) => fs::remove_file(&path),
+            Ok(_) => continue,
             Err(error) => Err(error),
         };
         if let Err(error) = remove {
@@ -455,7 +472,8 @@ async fn ship_one(
             // Quarantine out of pending/ before any further await so scan
             // cancellation cannot leave an already-rejected crash blocking the spool.
             ensure_discarded_dir(discarded)?;
-            let destination = discarded.join(uuid::Uuid::new_v4().to_string());
+            let destination =
+                discarded.join(format!("{QUARANTINE_PREFIX}{}", uuid::Uuid::new_v4()));
             fs::rename(entry, &destination)?;
             if let Err(error) = fs::remove_dir_all(&destination) {
                 tracing::warn!(
@@ -597,7 +615,13 @@ async fn post_envelope(
         .send()
         .await?;
     let status = response.status();
-    if status == reqwest::StatusCode::GONE {
+    let is_fenced = status == reqwest::StatusCode::GONE
+        && response
+            .headers()
+            .get(DETRITUS_ERROR_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(SOURCE_PURGED_MARKER);
+    if is_fenced {
         return Ok(PostOutcome::Gone(response));
     }
     if !status.is_success() {

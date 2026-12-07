@@ -52,9 +52,15 @@ async fn stored_config_discards_fenced_crash_and_ships_next_entry() {
 
 async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     let root = tempfile::tempdir().unwrap();
-    let residue = root.path().join("discarded/01-fenced");
+    let residue = root
+        .path()
+        .join("discarded/detritus-fenced-11111111-1111-1111-1111-111111111111");
     fs::create_dir_all(&residue).unwrap();
     fs::write(residue.join("dump.bin"), b"partially removed report").unwrap();
+    let unrelated_dir = root.path().join("discarded/user-notes");
+    fs::create_dir_all(&unrelated_dir).unwrap();
+    let unrelated_file = root.path().join("discarded/keep.txt");
+    fs::write(&unrelated_file, b"keep").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
@@ -78,7 +84,10 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
         }
     }
 
-    let server = serve_uploads(listener, ["410 Gone", "201 Created"]);
+    let server = serve_uploads(
+        listener,
+        ["410 Gone\r\nx-detritus-error: source_purged", "201 Created"],
+    );
     let token = SecretString::from("token");
     let shipped = tokio::time::timeout(Duration::from_secs(5), async {
         if stored_config {
@@ -92,12 +101,9 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     .unwrap();
     server.await.unwrap();
     assert_eq!(shipped, 1);
-    assert!(
-        fs::read_dir(root.path().join("discarded"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert!(!residue.exists());
+    assert!(unrelated_dir.is_dir());
+    assert_eq!(fs::read(&unrelated_file).unwrap(), b"keep");
     assert!(!root.path().join("pending/01-fenced").exists());
     assert!(!root.path().join("sent/01-fenced").exists());
     assert!(!root.path().join("pending/02-live").exists());
@@ -105,6 +111,31 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
         fs::read(root.path().join("sent/02-live/dump.bin")).unwrap(),
         b"02-live"
     );
+}
+
+#[tokio::test]
+async fn bare_410_without_detritus_marker_keeps_pending_report() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("pending/01-live");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("metadata.json"), test_metadata_json()).unwrap();
+    fs::write(entry.join("dump.bin"), b"live").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = serve_uploads_list(listener, vec!["410 Gone"]);
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        ship_pending_crashes(root.path(), endpoint, SecretString::from("token")),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    server.await.unwrap();
+    assert!(matches!(err, ShipError::Status(reqwest::StatusCode::GONE)));
+    assert!(entry.exists());
+    assert!(!root.path().join("discarded").exists());
 }
 
 fn test_metadata_json() -> Vec<u8> {
@@ -130,6 +161,13 @@ fn test_metadata_json() -> Vec<u8> {
 fn serve_uploads(
     listener: tokio::net::TcpListener,
     statuses: [&'static str; 2],
+) -> tokio::task::JoinHandle<()> {
+    serve_uploads_list(listener, statuses.into_iter().collect())
+}
+
+fn serve_uploads_list(
+    listener: tokio::net::TcpListener,
+    statuses: Vec<&'static str>,
 ) -> tokio::task::JoinHandle<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     tokio::spawn(async move {
