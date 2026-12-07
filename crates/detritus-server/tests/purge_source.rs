@@ -187,7 +187,7 @@ async fn purge_counts_canonical_and_legacy_uuid_directories() {
     let canonical = "abcdef01-2345-6789-abcd-ef0123456789";
     // Seed uppercase first with distinct filenames so case-insensitive APFS
     // keeps an uppercase directory name while preserving all three files and
-    // verifying matching_source_dirs does not double-count shared inodes.
+    // verifying survivor exclusion matches the on-disk casing.
     let spellings = [
         ("upper", "ABCDEF01-2345-6789-ABCD-EF0123456789"),
         ("simple", "abcdef0123456789abcdef0123456789"),
