@@ -78,7 +78,9 @@ Point clients at the public HTTPS origin, not the loopback listener.
 
 `detritus-client` calls `detritus::install_default_crypto_provider()` before
 building its HTTPS crash shipper. If you build your own `reqwest` client
-earlier at startup, call it yourself before the first TLS handshake.
+earlier at startup, call `detritus::install_default_crypto_provider()` before
+constructing that client (with `rustls-no-provider`, building a `reqwest` client
+without a provider installed can panic).
 
 ## Health Check
 

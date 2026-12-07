@@ -23,10 +23,17 @@ not the secret. Hashes from older Argon2 versions still authenticate.
 
 ```toml
 [[token]]
-id = "regicide-prod"
+id = "my-app-prod"
 secret = "$argon2id$v=19$m=19456,t=2,p=1$..."
-project = "regicide"
-source_prefix = "regicide/"
+project = "my-app"
+source_prefix = "my-app/"
+
+[[token]]
+id = "my-app-purge"
+secret = "$argon2id$v=19$m=19456,t=2,p=1$..."
+project = "my-app"
+source_prefix = "my-app/"
+can_purge = true
 
 [[token]]
 id = "rs-modde-prod"
@@ -97,7 +104,8 @@ Enable deletion with `can_purge = true` on a dedicated `[[token]]` entry
 Block `/v1/admin/*` at public ingress (including Caddy). Expose purge only
 through a private operator path.
 
-Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
+Send `POST /v1/admin/purge-source` with a dedicated purge-enabled token scoped to
+that project (`Authorization: Bearer <token>`, e.g. `my-app-purge` above),
 `Content-Type: application/json`, and a body such as:
 
 ```json

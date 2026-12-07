@@ -74,9 +74,10 @@ the base schema types or OTLP log facade.
 
 ## Public surface
 
-In 0.2.0, the public API consists of root constants, crash schema types, `SourceId`,
-feature-gated multipart helpers, and `otlp::{common, resource, logs}`, which hides
-the generated protobuf modules. Use `otlp::common::EntityRef` for resource entity
+In 0.2.0, the public API consists of root constants, crash schema types
+(`detritus_protocol::schema`), `SourceId`, feature-gated multipart helpers, and
+`otlp::{common, resource, logs}`, which hides the generated protobuf modules.
+Use `otlp::common::EntityRef` for resource entity
 references and `otlp::logs::ExportLogsPartialSuccess` for standard OTLP responses.
 Prefer root re-exports such as `detritus_protocol::CrashEnvelope` and
 `detritus_protocol::SourceId`.
