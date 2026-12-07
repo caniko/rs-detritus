@@ -55,11 +55,13 @@ The default connect timeout is 10 seconds, the read timeout is 30 seconds, and
 the total request timeout is 60 seconds. Failed or timed-out uploads remain in
 `pending/` and abort the scan — with one explicit exception: when the server
 returns `410 Gone` (indicating a permanently purged and fenced source), the
-shipper atomically quarantines the entry out of `pending/` into `discarded/`,
-deletes it locally (without moving it to `sent/` or counting it as shipped),
-and continues shipping any remaining pending crashes. Default HTTP-level retries
-are disabled: the spool controls replay, and a single upload attempt should not
-create multiple crash indexes.
+shipper atomically quarantines the entry out of `pending/` into `discarded/`
+(a quarantine failure aborts the scan). After quarantine succeeds, deleting the
+quarantined entry is best-effort (deletion errors are logged and residue is
+retried on the next scan); the entry is neither moved to `sent/` nor counted as
+shipped, and the current scan continues with any remaining pending crashes.
+Default HTTP-level retries are disabled: the spool controls replay, and a single
+upload attempt should not create multiple crash indexes.
 
 For a private CA, mutual TLS, a proxy, or different timeouts, configure a
 [Reqwest client](https://docs.rs/reqwest/0.13.5/reqwest/struct.ClientBuilder.html)

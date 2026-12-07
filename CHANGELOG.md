@@ -20,15 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `project` and `source_id` components must now be lowercase ASCII, and UUID
-  `source_id` values must use canonical lowercase hyphenated spelling (other
-  spellings are rejected with HTTP `400` / gRPC `InvalidArgument`). Startup
-  rejects existing uppercase or non-ASCII project and non-UUID source
-  directories under `logs/` and `crashes/by-source/` (legacy uppercase or
-  unhyphenated UUID source directories remain loadable so canonical purges can
-  delete them); see `docs/src/deployment/operations.md` for offline migration
-  steps covering directories, spools, producer configs, token scopes, and
-  `[[schema]]` entries.
+- `project` and `source_id` components must now be lowercase ASCII (uppercase or
+  non-ASCII values are rejected with HTTP `400` on crash upload and purge, and
+  gRPC `InvalidArgument` on log export). Non-canonical UUID `source_id`
+  spellings are rejected with HTTP `400` on `POST /v1/admin/purge-source` and
+  gRPC `InvalidArgument` on log export (crash uploads deserialize
+  `source.install_id` as `uuid::Uuid` and normalize it to canonical lowercase
+  hyphenated form before storage validation). Startup rejects existing uppercase
+  or non-ASCII project and non-UUID source directories under `logs/` and
+  `crashes/by-source/` (legacy uppercase or unhyphenated UUID source directories
+  remain loadable so canonical purges can delete them); see
+  `docs/src/deployment/operations.md` for offline migration steps covering
+  directories, spools, producer configs, token scopes, and `[[schema]]` entries.
 - `detritus-client`'s crash shipper now quarantines and discards pending
   entries rejected with HTTP `410 Gone` so a permanently fenced crash does not
   block subsequent reports in the same spool.

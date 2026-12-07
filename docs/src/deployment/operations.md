@@ -56,14 +56,17 @@ lowercase and hyphenated. Startup rejects existing uppercase or non-ASCII
 project or non-UUID source directories under `logs/` or `crashes/by-source/`;
 rename or remove them offline before upgrading (legacy uppercase or unhyphenated
 UUID source directories are accepted so purging the canonical lowercase UUID
-can delete them). Renaming directories on disk does not rewrite producer configurations, token
+can delete them).
+
+Renaming directories on disk does not rewrite producer configurations, token
 scopes, `[[schema]]` registrations, or pending client crash spools. Before
 upgrading an uppercase or non-ASCII project or non-UUID source, drain or
 migrate affected client spools (clients treat `400 Bad Request` as a
 scan-aborting error), update producer `project` / `source.install_id` values
-together with token `project` / `source_prefix` scopes, and update any
-`[[schema]].project` entries (and schema constraints on those identifiers) so
-startup does not fail with `SchemaProjectMismatch`.
+together with token `project` / `source_prefix` scopes, update any
+`[[schema]].project` entries (a mismatch fails startup with
+`SchemaProjectMismatch`), and update any in-file JSON schema constraints on
+those identifiers (stale constraints reject ingest).
 
 To create `--data-dir` at startup, the server needs a readable, writable,
 searchable parent directory that already exists. A pre-provisioned data
