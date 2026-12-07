@@ -101,7 +101,7 @@ Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
 `Content-Type: application/json`, and a body such as:
 
 ```json
-{"project":"regicide","install_id":"11111111-1111-1111-1111-111111111111"}
+{ "project": "my-app", "install_id": "11111111-1111-1111-1111-111111111111" }
 ```
 
 Before deleting files, the server closes the source's log writer and checks
