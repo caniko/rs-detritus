@@ -233,6 +233,19 @@ impl StoragePaths {
         }
     }
 
+    pub(crate) fn validate_existing_blob(&self, path: &Path) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file()
+            || !same_device(&metadata, &std::fs::metadata(&self.data_dir)?)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid blob: {}", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn contains_dir(&self, path: &Path) -> io::Result<bool> {
         // Trust the configured root, but check every component below it.
         let root = fs::metadata(&self.data_dir).await?;
@@ -404,7 +417,7 @@ impl StoragePaths {
         let storage = self.clone();
         let digest = Self::fence_digest(project, source);
         self.run_blocking(move || {
-            let exists = storage.fence_marker_exists(&storage.purged_sources_dir(), &digest)?;
+            let exists = storage.fence_marker_exists(&storage.purged_sources_dir(), &digest);
             // Read pending after probing the marker: another task may have
             // created it during the lookup but not yet made it durable.
             if storage
@@ -414,7 +427,7 @@ impl StoragePaths {
                 .contains(&digest)
             {
                 Ok(FenceState::Pending)
-            } else if exists {
+            } else if exists? {
                 Ok(FenceState::Committed)
             } else {
                 Ok(FenceState::None)
@@ -1040,5 +1053,25 @@ mod tests {
             .await
             .expect_err("missing fence root must fail mark");
         assert_eq!(mark.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn pending_fence_survives_inaccessible_marker_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+        storage.fail_next_fence_sync();
+        storage
+            .mark_source_purged("detritus", "install-1")
+            .await
+            .unwrap_err();
+        fs::rename(storage.purged_sources_dir(), root.path().join("offline"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.fence_state("detritus", "install-1").await.unwrap(),
+            FenceState::Pending
+        );
     }
 }

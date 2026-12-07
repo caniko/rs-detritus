@@ -338,19 +338,16 @@ async fn finalize_blob(
                 .ok_or_else(|| io::Error::other("crash blob path missing parent"))?;
             paths.prepare_blob_shard(parent)?;
 
-            let dedup = if path.try_exists()? {
-                true
-            } else {
-                match std::fs::hard_link(&temp_path, &path) {
-                    Ok(()) => false,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => true,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&temp_path);
-                        return Err(error);
-                    }
+            let dedup = match std::fs::hard_link(&temp_path, &path) {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    paths.validate_existing_blob(&path).map(|()| true)
                 }
+                Err(error) => Err(error),
             };
-            std::fs::remove_file(&temp_path)?;
+            let cleanup = std::fs::remove_file(&temp_path);
+            let dedup = dedup?;
+            cleanup?;
 
             // Sync the shard and its parent on dedup retries too: an earlier
             // attempt may have linked the blob without syncing it.

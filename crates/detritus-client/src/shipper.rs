@@ -495,7 +495,7 @@ async fn ship_one(
             // lock indefinitely, even when the caller's client has no timeout.
             if response
                 .content_length()
-                .is_none_or(|len| len <= MAX_DRAIN_BYTES as u64)
+                .is_some_and(|len| len <= MAX_DRAIN_BYTES as u64)
             {
                 let _ = tokio::time::timeout(Duration::from_millis(250), async {
                     let mut remaining = MAX_DRAIN_BYTES;
@@ -616,6 +616,7 @@ async fn post_envelope(
         .await?;
 
     let url = crash_url(endpoint);
+    let origin = url.origin();
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
         .map_err(|_| ShipError::InvalidToken)?;
     authorization.set_sensitive(true);
@@ -634,6 +635,7 @@ async fn post_envelope(
         .await?;
     let status = response.status();
     let is_fenced = status == reqwest::StatusCode::GONE
+        && response.url().origin() == origin
         && response
             .headers()
             .get(DETRITUS_ERROR_HEADER)

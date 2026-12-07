@@ -125,6 +125,16 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
 
 #[tokio::test]
 async fn stalled_marked_410_body_does_not_block_the_next_report() {
+    assert_stalled_410_does_not_block("Content-Length: 100", Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn unknown_length_marked_410_is_not_drained() {
+    assert_stalled_410_does_not_block("Transfer-Encoding: chunked", Duration::from_millis(200))
+        .await;
+}
+
+async fn assert_stalled_410_does_not_block(framing: &str, next_upload_timeout: Duration) {
     use tokio::io::{AsyncWriteExt, BufReader};
 
     let root = tempfile::tempdir().unwrap();
@@ -142,12 +152,16 @@ async fn stalled_marked_410_body_does_not_block_the_next_report() {
     let server = async {
         let mut first = BufReader::new(listener.accept().await.unwrap().0);
         read_upload_request(&mut first).await;
-        first.get_mut().write_all(
-            b"HTTP/1.1 410 Gone\r\nx-detritus-error: source_purged\r\nContent-Length: 100\r\n\r\n",
-        ).await.unwrap();
+        let headers =
+            format!("HTTP/1.1 410 Gone\r\nx-detritus-error: source_purged\r\n{framing}\r\n\r\n");
+        first.get_mut().write_all(headers.as_bytes()).await.unwrap();
         // Keep the first socket open without sending any body. Only answer
         // the next report when the shipper makes progress on a new socket.
-        let mut second = BufReader::new(listener.accept().await.unwrap().0);
+        let (socket, _) = tokio::time::timeout(next_upload_timeout, listener.accept())
+            .await
+            .expect("next report must not wait for a drain on an unknown-length response")
+            .unwrap();
+        let mut second = BufReader::new(socket);
         read_upload_request(&mut second).await;
         second
             .get_mut()
@@ -199,6 +213,53 @@ async fn bare_410_without_detritus_marker_keeps_pending_report() {
     assert!(matches!(err, ShipError::Status(reqwest::StatusCode::GONE)));
     assert!(entry.exists());
     assert!(!root.path().join("discarded").exists());
+}
+
+#[tokio::test]
+async fn cross_origin_marked_410_keeps_pending_report() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("pending/first");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join("metadata.json"), test_metadata_json()).unwrap();
+    fs::write(entry.join("dump.bin"), b"dump").unwrap();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirected = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", origin.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let location = format!("http://{}/v1/crashes", redirected.local_addr().unwrap());
+    let server = async {
+        let mut original = BufReader::new(origin.accept().await.unwrap().0);
+        read_upload_request(&mut original).await;
+        original
+            .get_mut()
+            .write_all(
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut redirected = BufReader::new(redirected.accept().await.unwrap().0);
+        read_upload_request(&mut redirected).await;
+        redirected
+            .get_mut()
+            .write_all(b"HTTP/1.1 410 Gone\r\nx-detritus-error: source_purged\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    crate::install_default_crypto_provider();
+    let shipper = CrashShipper::with_client(reqwest::Client::new(), SecretString::from("token"));
+    let ((), result) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, shipper.ship_pending(root.path(), endpoint))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(ShipError::Status(reqwest::StatusCode::GONE))
+    ));
+    assert_eq!(fs::read(entry.join("dump.bin")).unwrap(), b"dump");
 }
 
 fn test_metadata_json() -> Vec<u8> {

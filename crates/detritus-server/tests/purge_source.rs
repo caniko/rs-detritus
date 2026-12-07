@@ -241,6 +241,55 @@ async fn purge_counts_canonical_and_legacy_uuid_directories() {
 }
 
 #[tokio::test]
+async fn scoped_purge_rejects_legacy_uuid_outside_token_prefix() {
+    let server = TestServer::start(true, "detritus/aaaa").await;
+    let root = server.root.path();
+    let hash = "ab".repeat(32);
+    let blob = root.join(format!("crashes/by-hash/ab/{hash}.bin"));
+    let index = json!({"dump": {"sha256": hash}}).to_string();
+    write(&blob, b"keep blob").await;
+    for (canonical, legacy_log) in [
+        ("aaaaaaaa-1111-4111-8111-111111111111", true),
+        ("aaaaaaaa-2222-4222-8222-222222222222", false),
+    ] {
+        let legacy = canonical.to_ascii_uppercase();
+        let log_id = if legacy_log { &legacy } else { canonical };
+        let index_id = if legacy_log { canonical } else { &legacy };
+        let log = root.join(format!("logs/{PROJECT}/{log_id}/legacy.ndjson"));
+        let crash = root.join(format!("crashes/by-source/{PROJECT}/{index_id}/crash.json"));
+        let canonical_log = root.join(format!("logs/{PROJECT}/{canonical}/canonical.ndjson"));
+        write(&log, b"keep log").await;
+        write(&canonical_log, b"keep canonical log").await;
+        write(&crash, index.as_bytes()).await;
+
+        assert_eq!(
+            server
+                .purge(PROJECT, canonical, Some(BEARER))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(fs::read(log).await.unwrap(), b"keep log");
+        assert_eq!(
+            fs::read(canonical_log).await.unwrap(),
+            b"keep canonical log"
+        );
+        assert_eq!(fs::read(crash).await.unwrap(), index.as_bytes());
+    }
+    assert_eq!(fs::read(blob).await.unwrap(), b"keep blob");
+    assert!(
+        fs::read_dir(root.join("purged-sources"))
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn purge_can_retry_after_a_corrupt_surviving_index_is_repaired() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();

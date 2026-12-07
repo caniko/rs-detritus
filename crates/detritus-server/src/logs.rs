@@ -172,27 +172,33 @@ impl LogsHandler {
     }
 
     async fn check_purge_fences(&self, sources: &HashSet<&SourceKey>) -> Result<(), Status> {
+        let mut pending = false;
+        let mut lookup_failed = false;
         for source in sources {
-            let fence = self
+            match self
                 .writers
                 .storage
                 .fence_state(&source.project, &source.source_id)
                 .await
-                .map_err(|error| {
-                    tracing::error!(%error, ?source, "failed to check source purge fence");
-                    Status::internal("failed to check source purge fence")
-                })?;
-            match fence {
-                FenceState::None => {}
-                FenceState::Pending => {
-                    return Err(Status::unavailable("source purge fence is not yet durable"));
-                }
-                FenceState::Committed => {
+            {
+                Ok(FenceState::None) => {}
+                Ok(FenceState::Pending) => pending = true,
+                Ok(FenceState::Committed) => {
                     return Err(Status::failed_precondition("source has been purged"));
+                }
+                Err(error) => {
+                    tracing::error!(%error, ?source, "failed to check source purge fence");
+                    lookup_failed = true;
                 }
             }
         }
-        Ok(())
+        if pending {
+            Err(Status::unavailable("source purge fence is not yet durable"))
+        } else if lookup_failed {
+            Err(Status::internal("failed to check source purge fence"))
+        } else {
+            Ok(())
+        }
     }
 }
 

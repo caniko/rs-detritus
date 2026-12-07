@@ -289,19 +289,40 @@ async fn fenced_resource_rejects_entire_batch_before_enqueue() {
         any_value::Value::StringValue("purged".into()),
     );
     let token = store.authenticate("secret-token").unwrap();
-    for expected in [tonic::Code::Unavailable, tonic::Code::FailedPrecondition] {
-        if expected == tonic::Code::FailedPrecondition {
-            storage.mark_source_purged("tests", "purged").await.unwrap();
-        }
-        let mut request = Request::new(ExportLogsServiceRequest {
-            resource_logs: vec![live.clone(), purged.clone()],
-        });
+    let mut committed = live.clone();
+    committed.resource.as_mut().unwrap().attributes[3] = attr(
+        "source.install_id",
+        any_value::Value::StringValue("committed".into()),
+    );
+    storage
+        .mark_source_purged("tests", "committed")
+        .await
+        .unwrap();
+    let export = |resource_logs| {
+        let mut request = Request::new(ExportLogsServiceRequest { resource_logs });
         request.metadata_mut().insert(
             GRPC_VERSION_KEY,
             PROTOCOL_VERSION.to_string().parse().unwrap(),
         );
         request.extensions_mut().insert(token.clone());
-        assert_eq!(handler.export(request).await.unwrap_err().code(), expected);
+        handler.export(request)
+    };
+    assert_eq!(
+        export(vec![live.clone(), purged.clone()])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    // Each export constructs a fresh HashSet with a different iteration seed.
+    for _ in 0..32 {
+        assert_eq!(
+            export(vec![live.clone(), purged.clone(), committed.clone()])
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
     pool.shutdown().await;
     assert!(

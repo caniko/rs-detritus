@@ -80,6 +80,47 @@ fn headers() -> HeaderMap {
     headers
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn upload_rejects_directory_or_dangling_symlink_at_blob_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, token, metadata) = setup(dir.path()).await;
+    let dump = b"dump";
+    let blob = state.storage.blob_path(&hex::encode(Sha256::digest(dump)));
+    fs::create_dir_all(&blob).await.unwrap();
+
+    for dangling_symlink in [false, true] {
+        if dangling_symlink {
+            fs::remove_dir(&blob).await.unwrap();
+            fs::symlink(dir.path().join("missing"), &blob)
+                .await
+                .unwrap();
+        }
+        let result = crashes_inner(
+            &state,
+            &token,
+            headers(),
+            body(&[(Some("metadata"), &metadata), (Some("dump"), dump)]),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        for path in [state.storage.tmp_dir(), state.storage.indexes_dir()] {
+            assert!(
+                fs::read_dir(path)
+                    .await
+                    .unwrap()
+                    .next_entry()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn staged_crash_can_finish_after_a_sweep() {
     let dir = tempfile::tempdir().unwrap();

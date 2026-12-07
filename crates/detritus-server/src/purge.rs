@@ -85,13 +85,15 @@ pub(crate) async fn purge_source(
     tokio::spawn(
         async move {
             let _guard = guard;
-            let result = delete_source(&task_state, &task_source, &mut stats).await;
-            task_state.rate_limiter.remove_source(&task_source).await;
-            let status = if result.is_ok() {
-                StatusCode::OK
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+            let result = delete_source(&task_state, &task_token, &task_source, &mut stats).await;
+            let status = match result {
+                Ok(true) => StatusCode::OK,
+                Ok(false) => StatusCode::FORBIDDEN,
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            if status != StatusCode::FORBIDDEN {
+                task_state.rate_limiter.remove_source(&task_source).await;
+            }
             record_purge(
                 &task_state.metrics,
                 Some(&task_token),
@@ -100,11 +102,14 @@ pub(crate) async fn purge_source(
                 started,
                 &stats,
             );
-            if let Err(error) = result {
-                tracing::error!(%error, "source purge failed");
-                return error_response(status, "source purge failed");
+            match result {
+                Ok(true) => Json(stats).into_response(),
+                Ok(false) => error_response(status, "token is not permitted to purge this source"),
+                Err(error) => {
+                    tracing::error!(%error, "source purge failed");
+                    error_response(status, "source purge failed")
+                }
             }
-            Json(stats).into_response()
         }
         .in_current_span(),
     )
@@ -126,17 +131,27 @@ pub(crate) async fn purge_source(
 
 async fn delete_source(
     state: &AppState,
+    token: &TokenContext,
     source: &SourceKey,
     stats: &mut JanitorStats,
-) -> Result<(), JanitorError> {
+) -> Result<bool, JanitorError> {
     let storage = &state.storage;
+    let canonical_indexes = storage.source_indexes_dir(source);
+    let canonical_logs = storage.source_logs_dir(source);
+    let index_dirs = storage.matching_source_dirs(&canonical_indexes).await?;
+    let log_dirs = storage.matching_source_dirs(&canonical_logs).await?;
+    if index_dirs.iter().chain(&log_dirs).any(|dir| {
+        !dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| token.allows_source(&source.project, name))
+    }) {
+        return Ok(false);
+    }
     storage
         .mark_source_purged(&source.project, &source.source_id)
         .await?;
     state.writers.close_source(source).await;
     state.metrics.remove_writer_queue_depth(&source.canonical());
-    let canonical_indexes = storage.source_indexes_dir(source);
-    let index_dirs = storage.matching_source_dirs(&canonical_indexes).await?;
     let mut candidates = HashSet::new();
     let mut indexes = Vec::new();
     for dir in &index_dirs {
@@ -154,12 +169,22 @@ async fn delete_source(
             }
         }
     }
-    let canonical_logs = storage.source_logs_dir(source);
-    for dir in storage.matching_source_dirs(&canonical_logs).await? {
-        let logs = storage.flat_files(&dir).await?;
+    // The writer may have created the canonical directory while draining.
+    // Probe it after removing the discovered paths so a case-insensitive
+    // alias is not counted twice.
+    let missing_canonical = !log_dirs.contains(&canonical_logs);
+    for (dir, check_exists) in log_dirs
+        .iter()
+        .map(|dir| (dir, false))
+        .chain(missing_canonical.then_some((&canonical_logs, true)))
+    {
+        if check_exists && !storage.contains_dir(dir).await? {
+            continue;
+        }
+        let logs = storage.flat_files(dir).await?;
         let bytes = tree_bytes(&logs).await?;
         let count = logs.len() as u64;
-        storage.remove_source_dir(&dir, logs).await?;
+        storage.remove_source_dir(dir, logs).await?;
         stats.logs_deleted += count;
         stats.bytes_freed += bytes;
     }
@@ -201,7 +226,7 @@ async fn delete_source(
         stats.bytes_freed += bytes;
     }
     sync_source_parent(storage, &canonical_indexes).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn tree_bytes(files: &[PathBuf]) -> io::Result<u64> {
