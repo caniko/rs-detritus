@@ -32,12 +32,13 @@ Do not bind `0.0.0.0:4317` just to make the proxy work.
 
 ## Caddyfile Configuration
 
-Configure Caddy to deny `/v1/admin/*` before forwarding remaining requests over
-`h2c` to the loopback receiver:
+Configure Caddy to deny `/v1/admin/*` and `/metrics` (keeping `/healthz` public)
+before forwarding remaining requests over `h2c` to the loopback receiver:
 
 ```caddyfile
 detritus.example.com {
-  handle /v1/admin/* {
+  @private path /v1/admin/* /metrics
+  handle @private {
     respond 403
   }
 
@@ -55,10 +56,10 @@ On NixOS, enable `services.detritus` on loopback and embed the same handler
 block inside `services.caddy.virtualHosts."detritus.example.com".extraConfig`
 (or your host's Caddy virtual host module).
 
-Block `/v1/admin/*` on the public reverse proxy before forwarding traffic, and
-use private operator ingress for source purges as described in
-[Operations](operations.md#purging-a-source). Use `h2c` upstream so `tonic` can
-serve gRPC over cleartext loopback.
+Block `/v1/admin/*` and `/metrics` on the public reverse proxy before forwarding
+traffic, scrape `/metrics` over loopback, and use private operator ingress for
+source purges as described in [Operations](operations.md#purging-a-source). Use
+`h2c` upstream so `tonic` can serve gRPC over cleartext loopback.
 
 ## Body Size And Timeouts
 

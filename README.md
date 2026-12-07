@@ -48,9 +48,10 @@ cargo install detritus-server    # build from crates.io
   limited to other root Markdown files can skip the aggregate `CI` jobs). Full
   `CI` runs check formatting, Nix flake checks, all-feature and
   no-default-feature tests/Clippy, warning-free docs, Rust 1.88 compatibility,
-  and dependency policy. The separate
-  [coverage workflow](.github/workflows/coverage.yaml) still runs and supplies
-  the per-crate coverage gate, isolated feature checks, and HTML/JSON reports.
+  dependency policy, and enforce per-crate coverage through `gate-coverage`.
+  The separate [coverage workflow](.github/workflows/coverage.yaml) repeats the
+  per-crate coverage gate independently of the path classifier, tests isolated
+  features, and uploads HTML/JSON reports.
 - Signed `X.Y.Z` tags publish to crates.io in dependency order using the
   `CRATES_IO_API_TOKEN` secret in the `simit-crates-io` GitHub Actions
   environment (restricted to the protected `trunk` branch). CI verifies and dry-runs each
