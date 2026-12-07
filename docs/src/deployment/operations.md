@@ -110,9 +110,10 @@ Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
 ```
 
 The server permanently fences the exact `(project, install_id)` before draining
-its log writer or deleting data. The parent directory of `--data-dir` must exist
-before startup so the server can make the storage root and `purged-sources/`
-durable before serving. The fence survives restarts and retention
+its log writer or deleting data. Creating `--data-dir` on startup requires a
+readable, writable, searchable parent directory so the server can make the
+storage root durable before serving; a pre-provisioned `--data-dir` also works
+under a traverse-only parent. The fence survives restarts and retention
 sweeps. Later log exports return gRPC `FailedPrecondition`; crash uploads that
 have not yet been published when the fence is set return HTTP `410 Gone`, even
 if they started before the purge.

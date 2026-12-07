@@ -317,9 +317,10 @@ async fn finalize_blob(
     sha256: &str,
 ) -> Result<(String, bool), CrashError> {
     let dest = storage.blob_path(sha256);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).await?;
-    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::other("crash blob path missing parent"))?;
+    fs::create_dir_all(parent).await?;
 
     let dedup = if fs::try_exists(&dest).await? {
         fs::remove_file(&temp_path).await?;
@@ -340,6 +341,14 @@ async fn finalize_blob(
             }
         }
     };
+
+    // Sync the shard directory and `crashes/by-hash` before publishing the
+    // index, including on dedup retries in case an earlier attempt linked
+    // before syncing.
+    crate::storage::sync_directory(parent).await?;
+    if let Some(by_hash) = parent.parent() {
+        crate::storage::sync_directory(by_hash).await?;
+    }
 
     let relative = storage
         .relative_to_data_dir(&dest)

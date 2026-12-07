@@ -133,6 +133,7 @@ impl StoragePaths {
         fs::create_dir_all(self.data_dir.join("crashes").join("by-source")).await?;
         fs::create_dir_all(self.tmp_dir()).await?;
         fs::create_dir_all(self.purged_sources_dir()).await?;
+        sync_directory(&self.data_dir.join("crashes").join("by-hash")).await?;
         sync_directory(&self.indexes_dir()).await?;
         sync_directory(&self.data_dir.join("crashes")).await?;
         sync_directory(&self.purged_sources_dir()).await?;
