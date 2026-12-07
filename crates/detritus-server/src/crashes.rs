@@ -23,7 +23,7 @@ use crate::{
     auth::TokenContext,
     schemas::{SchemaError, SchemaKind},
     server::AppState,
-    storage::{LockedTempDir, SourceKey, StorageError, StoragePaths, sync_directory},
+    storage::{FenceState, LockedTempDir, SourceKey, StorageError, StoragePaths, sync_directory},
 };
 
 const METADATA_MAX_BYTES: u64 = 64 * 1024;
@@ -235,13 +235,14 @@ async fn crashes_inner(
 }
 
 async fn check_purge_fence(storage: &StoragePaths, source: &SourceKey) -> Result<(), CrashError> {
-    if storage
-        .is_source_purged(&source.project, &source.source_id)
+    match storage
+        .fence_state(&source.project, &source.source_id)
         .await?
     {
-        return Err(CrashError::SourcePurged);
+        FenceState::None => Ok(()),
+        FenceState::Pending => Err(CrashError::PurgeFencePending),
+        FenceState::Committed => Err(CrashError::SourcePurged),
     }
-    Ok(())
 }
 
 async fn read_metadata(mut field: Field<'_>) -> Result<CrashMetadata, CrashError> {
@@ -329,12 +330,13 @@ async fn finalize_blob(
 ) -> Result<(String, bool), CrashError> {
     let dest = storage.blob_path(sha256);
     let path = dest.clone();
+    let paths = storage.clone();
     let dedup = storage
         .run_blocking(move || {
             let parent = path
                 .parent()
                 .ok_or_else(|| io::Error::other("crash blob path missing parent"))?;
-            std::fs::create_dir_all(parent)?;
+            paths.prepare_blob_shard(parent)?;
 
             let dedup = if path.try_exists()? {
                 true
@@ -426,6 +428,8 @@ pub(crate) enum CrashError {
     PermissionDenied,
     #[error("source has been purged")]
     SourcePurged,
+    #[error("source purge fence is not yet durable")]
+    PurgeFencePending,
     #[error("crash rate limit exceeded")]
     RateLimited,
     #[error("payload exceeds maximum size of {max} bytes")]
@@ -489,6 +493,7 @@ impl CrashError {
             Self::ProtocolVersion { .. } => StatusCode::PRECONDITION_FAILED,
             Self::PermissionDenied => StatusCode::FORBIDDEN,
             Self::SourcePurged => StatusCode::GONE,
+            Self::PurgeFencePending => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::SchemaValidation { .. } => StatusCode::UNPROCESSABLE_ENTITY,

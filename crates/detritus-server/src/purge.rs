@@ -18,8 +18,7 @@ use tracing::Instrument;
 use crate::{
     auth::{TokenContext, endpoint_label, error_response},
     janitor::{
-        JanitorError, JanitorStats, collect_durable_index_files, collect_files, is_crash_index,
-        read_index_hashes,
+        JanitorError, JanitorStats, collect_durable_index_files, is_crash_index, read_index_hashes,
     },
     metrics::Metrics,
     server::AppState,
@@ -141,11 +140,11 @@ async fn delete_source(
     let mut candidates = HashSet::new();
     let mut indexes = Vec::new();
     for dir in &index_dirs {
-        let files = collect_files(storage, dir).await?;
+        let files = storage.flat_files(dir).await?;
         for index in files.iter().filter(|file| is_crash_index(file)) {
             candidates.extend(read_index_hashes(index).await?);
         }
-        indexes.push((files.len() as u64, tree_bytes(&files).await?));
+        indexes.push((files.len() as u64, tree_bytes(&files).await?, files));
     }
     if !candidates.is_empty() {
         let survivors = collect_durable_index_files(storage, &index_dirs).await?;
@@ -157,12 +156,12 @@ async fn delete_source(
     }
     let canonical_logs = storage.source_logs_dir(source);
     for dir in storage.matching_source_dirs(&canonical_logs).await? {
-        let logs = collect_files(storage, &dir).await?;
+        let logs = storage.flat_files(&dir).await?;
         let bytes = tree_bytes(&logs).await?;
-        if remove_source_dir(storage, &dir).await? {
-            stats.logs_deleted += logs.len() as u64;
-            stats.bytes_freed += bytes;
-        }
+        let count = logs.len() as u64;
+        storage.remove_source_dir(&dir, logs).await?;
+        stats.logs_deleted += count;
+        stats.bytes_freed += bytes;
     }
     sync_source_parent(storage, &canonical_logs).await?;
 
@@ -196,11 +195,10 @@ async fn delete_source(
     for shard in shards {
         storage.sync_dir(&shard).await?;
     }
-    for (dir, (count, bytes)) in index_dirs.iter().zip(indexes) {
-        if remove_source_dir(storage, dir).await? {
-            stats.indexes_deleted += count;
-            stats.bytes_freed += bytes;
-        }
+    for (dir, (count, bytes, files)) in index_dirs.iter().zip(indexes) {
+        storage.remove_source_dir(dir, files).await?;
+        stats.indexes_deleted += count;
+        stats.bytes_freed += bytes;
     }
     sync_source_parent(storage, &canonical_indexes).await?;
     Ok(())
@@ -209,17 +207,9 @@ async fn delete_source(
 async fn tree_bytes(files: &[PathBuf]) -> io::Result<u64> {
     let mut bytes = 0;
     for file in files {
-        bytes += fs::metadata(file).await?.len();
+        bytes += fs::symlink_metadata(file).await?.len();
     }
     Ok(bytes)
-}
-
-async fn remove_source_dir(storage: &StoragePaths, path: &Path) -> io::Result<bool> {
-    match storage.remove_dir_all(path).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 async fn sync_source_parent(storage: &StoragePaths, path: &Path) -> io::Result<()> {

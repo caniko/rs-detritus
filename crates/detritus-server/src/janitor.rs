@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{
     metrics::{JanitorMetricStats, Metrics},
-    storage::StoragePaths,
+    storage::{FenceState, StoragePaths},
 };
 
 /// Retention policy for logs, crash indexes, and unreferenced crash blobs.
@@ -126,7 +126,14 @@ async fn sweep_once(
 ) -> Result<(), JanitorError> {
     prune_logs(storage, config.logs_ttl_days, stats).await?;
     // Snapshot candidates before scanning indexes, never the other way around.
-    let snapshot = collect_files(storage, &storage.data_dir().join("crashes/by-hash")).await?;
+    let snapshot = walk_files(
+        storage,
+        &storage.data_dir().join("crashes/by-hash"),
+        1,
+        &[],
+        None::<&SyncIndexDirectory>,
+    )
+    .await?;
     let referenced =
         collect_index_references(storage, config.crashes_ttl_days, stats, sync).await?;
     sweep_blobs(storage, &snapshot, &referenced, stats).await
@@ -138,7 +145,7 @@ async fn prune_logs(
     stats: &mut JanitorStats,
 ) -> Result<(), JanitorError> {
     let root = storage.data_dir().join("logs");
-    let files = collect_files(storage, &root).await?;
+    let files = walk_files(storage, &root, 2, &[], None::<&SyncIndexDirectory>).await?;
     for file in files {
         if file.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
             continue;
@@ -162,7 +169,7 @@ async fn collect_index_references(
     let root = storage.indexes_dir();
     // A previous cycle (or process) may have unlinked an index without
     // successfully syncing its directory. Make those absences durable too.
-    let files = walk_files(storage, &root, &[], Some(sync)).await?;
+    let files = walk_files(storage, &root, 2, &[], Some(sync)).await?;
     let mut unlinked_parents = HashSet::new();
     let mut referenced = HashSet::new();
     let mut corrupt = None;
@@ -182,7 +189,7 @@ async fn collect_index_references(
                         Ok(uuid) => uuid.hyphenated().encode_lower(&mut canonical),
                         Err(_) => source,
                     };
-                    storage.is_source_purged(project, source).await?
+                    storage.fence_state(project, source).await? != FenceState::None
                 }
                 _ => false,
             };
@@ -277,10 +284,6 @@ async fn sweep_blobs(
     Ok(())
 }
 
-pub(crate) async fn collect_files(storage: &StoragePaths, root: &Path) -> io::Result<Vec<PathBuf>> {
-    walk_files(storage, root, &[], None::<&SyncIndexDirectory>).await
-}
-
 pub(crate) async fn collect_durable_index_files(
     storage: &StoragePaths,
     exclude: &[PathBuf],
@@ -290,6 +293,7 @@ pub(crate) async fn collect_durable_index_files(
     walk_files(
         storage,
         &storage.indexes_dir(),
+        2,
         exclude,
         Some(&SyncIndexDirectory),
     )
@@ -315,17 +319,22 @@ impl DirectorySync for SyncIndexDirectory {
 async fn walk_files(
     storage: &StoragePaths,
     root: &Path,
+    levels: usize,
     exclude: &[PathBuf],
     sync: Option<&impl DirectorySync>,
 ) -> io::Result<Vec<PathBuf>> {
     if !storage.contains_dir(root).await? {
         return Ok(Vec::new());
     }
-    let mut dirs = vec![root.to_path_buf()];
+    let mut dirs = vec![(root.to_path_buf(), levels)];
     let mut files = Vec::new();
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, levels)) = dirs.pop() {
         if let Some(sync) = sync {
             sync.sync(storage, &dir).await?;
+        }
+        if levels == 0 {
+            files.extend(storage.flat_files(&dir).await?);
+            continue;
         }
         let mut entries = fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -333,16 +342,8 @@ async fn walk_files(
             if exclude.contains(&path) {
                 continue;
             }
-            let ty = entry.file_type().await?;
-            if ty.is_dir() {
-                dirs.push(path);
-            } else if ty.is_file() {
-                files.push(path);
-            } else if ty.is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected symlink in storage tree: {}", path.display()),
-                ));
+            if storage.contains_dir(&path).await? {
+                dirs.push((path, levels - 1));
             }
         }
     }

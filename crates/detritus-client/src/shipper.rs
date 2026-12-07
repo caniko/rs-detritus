@@ -476,6 +476,7 @@ async fn ship_one(
     let envelope = read_envelope(entry)?;
     match post_envelope(endpoint, token, &envelope, config, client).await? {
         PostOutcome::Gone(mut response) => {
+            const MAX_DRAIN_BYTES: usize = 4096;
             // Quarantine out of pending/ before any further await so scan
             // cancellation cannot leave an already-rejected crash blocking the spool.
             ensure_discarded_dir(discarded)?;
@@ -490,16 +491,26 @@ async fn ship_one(
                 );
             }
             tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
-            // Best-effort drain after retirement so HTTP/1 connections can still be reused.
-            loop {
-                match response.chunk().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(error) => {
-                        tracing::debug!(%error, "could not drain 410 Gone response");
-                        break;
+            // Keep HTTP/1 reuse for small responses without holding the spool
+            // lock indefinitely, even when the caller's client has no timeout.
+            if response
+                .content_length()
+                .is_none_or(|len| len <= MAX_DRAIN_BYTES as u64)
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    let mut remaining = MAX_DRAIN_BYTES;
+                    while remaining > 0 {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) => remaining = remaining.saturating_sub(chunk.len()),
+                            Ok(None) => break,
+                            Err(error) => {
+                                tracing::debug!(%error, "could not drain 410 Gone response");
+                                break;
+                            }
+                        }
                     }
-                }
+                })
+                .await;
             }
             Ok(UploadOutcome::Gone)
         }

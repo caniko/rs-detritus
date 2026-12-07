@@ -140,6 +140,7 @@ fn invalid_protocol_metadata_and_grpc_statuses_have_stable_error_codes() {
         (tonic::Code::InvalidArgument, "400"),
         (tonic::Code::FailedPrecondition, "412"),
         (tonic::Code::Internal, "500"),
+        (tonic::Code::Unavailable, "503"),
     ] {
         assert_eq!(grpc_status_label(code), expected);
     }
@@ -255,9 +256,13 @@ async fn fenced_resource_rejects_entire_batch_before_enqueue() {
     let dir = tempfile::tempdir().unwrap();
     let storage = StoragePaths::new(dir.path().to_owned());
     storage.prepare().await.unwrap();
-    storage.mark_source_purged("tests", "purged").await.unwrap();
+    storage.fail_next_fence_sync();
+    storage
+        .mark_source_purged("tests", "purged")
+        .await
+        .unwrap_err();
     let root_lock = Arc::new(storage.lock_exclusive().unwrap());
-    let pool = LogWriterPool::new(storage.with_root_lock(root_lock));
+    let pool = LogWriterPool::new(storage.clone().with_root_lock(root_lock));
     let handler = LogsHandler::new(
         pool.clone(),
         RateLimiter::new(crate::RateLimitConfig::default()),
@@ -283,19 +288,21 @@ async fn fenced_resource_rejects_entire_batch_before_enqueue() {
         "source.install_id",
         any_value::Value::StringValue("purged".into()),
     );
-    let mut request = Request::new(ExportLogsServiceRequest {
-        resource_logs: vec![live, purged],
-    });
-    request.metadata_mut().insert(
-        GRPC_VERSION_KEY,
-        PROTOCOL_VERSION.to_string().parse().unwrap(),
-    );
-    request
-        .extensions_mut()
-        .insert(store.authenticate("secret-token").unwrap());
-    let error = handler.export(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(error.message(), "source has been purged");
+    let token = store.authenticate("secret-token").unwrap();
+    for expected in [tonic::Code::Unavailable, tonic::Code::FailedPrecondition] {
+        if expected == tonic::Code::FailedPrecondition {
+            storage.mark_source_purged("tests", "purged").await.unwrap();
+        }
+        let mut request = Request::new(ExportLogsServiceRequest {
+            resource_logs: vec![live.clone(), purged.clone()],
+        });
+        request.metadata_mut().insert(
+            GRPC_VERSION_KEY,
+            PROTOCOL_VERSION.to_string().parse().unwrap(),
+        );
+        request.extensions_mut().insert(token.clone());
+        assert_eq!(handler.export(request).await.unwrap_err().code(), expected);
+    }
     pool.shutdown().await;
     assert!(
         std::fs::read_dir(dir.path().join("logs"))

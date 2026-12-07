@@ -28,7 +28,7 @@ use crate::{
     metrics::Metrics,
     rate_limit::RateLimiter,
     schemas::{SchemaError, SchemaKind, SchemaRegistry},
-    storage::{SourceKey, StorageError, StoragePaths},
+    storage::{FenceState, SourceKey, StorageError, StoragePaths},
 };
 
 const WRITER_CHANNEL_CAPACITY: usize = 10_000;
@@ -173,17 +173,23 @@ impl LogsHandler {
 
     async fn check_purge_fences(&self, sources: &HashSet<&SourceKey>) -> Result<(), Status> {
         for source in sources {
-            let purged = self
+            let fence = self
                 .writers
                 .storage
-                .is_source_purged(&source.project, &source.source_id)
+                .fence_state(&source.project, &source.source_id)
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, ?source, "failed to check source purge fence");
                     Status::internal("failed to check source purge fence")
                 })?;
-            if purged {
-                return Err(Status::failed_precondition("source has been purged"));
+            match fence {
+                FenceState::None => {}
+                FenceState::Pending => {
+                    return Err(Status::unavailable("source purge fence is not yet durable"));
+                }
+                FenceState::Committed => {
+                    return Err(Status::failed_precondition("source has been purged"));
+                }
             }
         }
         Ok(())
@@ -198,6 +204,7 @@ fn grpc_status_label(code: tonic::Code) -> &'static str {
         tonic::Code::ResourceExhausted => "429",
         tonic::Code::InvalidArgument => "400",
         tonic::Code::FailedPrecondition => "412",
+        tonic::Code::Unavailable => "503",
         _ => "500",
     }
 }

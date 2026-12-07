@@ -1,9 +1,10 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+    collections::HashSet,
     io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use chrono::NaiveDate;
@@ -63,12 +64,22 @@ impl LockedTempDir {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceState {
+    None,
+    Pending,
+    Committed,
+}
+
 #[doc(hidden)]
 /// Hidden storage path helper used by integration tests.
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
     data_dir: PathBuf,
     root_lock: Option<Arc<std::fs::File>>,
+    pending_fences: Arc<Mutex<HashSet<[u8; 32]>>>,
+    #[cfg(test)]
+    fail_next_fence_sync: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StoragePaths {
@@ -77,6 +88,9 @@ impl StoragePaths {
         Self {
             data_dir,
             root_lock: None,
+            pending_fences: Arc::default(),
+            #[cfg(test)]
+            fail_next_fence_sync: Arc::default(),
         }
     }
 
@@ -105,10 +119,19 @@ impl StoragePaths {
         self.run_blocking(move || std::fs::remove_file(path)).await
     }
 
-    pub(crate) async fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        let path = path.to_owned();
-        self.run_blocking(move || std::fs::remove_dir_all(path))
-            .await
+    pub(crate) async fn remove_source_dir(
+        &self,
+        dir: &Path,
+        files: Vec<PathBuf>,
+    ) -> io::Result<()> {
+        let dir = dir.to_owned();
+        self.run_blocking(move || {
+            for file in files {
+                std::fs::remove_file(file)?;
+            }
+            std::fs::remove_dir(dir)
+        })
+        .await
     }
 
     pub(crate) async fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -168,6 +191,9 @@ impl StoragePaths {
         for dir in STORAGE_DIRS {
             check_storage_dir(&self.data_dir.join(dir), &root)?;
         }
+        for shard in std::fs::read_dir(self.data_dir.join("crashes/by-hash"))? {
+            check_storage_dir(&shard?.path(), &root)?;
+        }
 
         for dir in [self.data_dir.join("logs"), self.indexes_dir()] {
             for project in std::fs::read_dir(dir)? {
@@ -178,15 +204,38 @@ impl StoragePaths {
                 for source in std::fs::read_dir(&path)? {
                     let source = source?;
                     ensure_lowercase_ascii_dir_name(&source.file_name(), "source", true)?;
-                    check_storage_dir(&source.path(), &root)?;
+                    for file in flat_files(&source.path(), &root)? {
+                        file?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
+    pub(crate) async fn flat_files(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let data_dir = self.data_dir.clone();
+        let dir = dir.to_owned();
+        self.run_blocking(move || flat_files(&dir, &std::fs::metadata(data_dir)?)?.collect())
+            .await
+    }
+
+    pub(crate) fn prepare_blob_shard(&self, shard: &Path) -> io::Result<()> {
+        let root = std::fs::metadata(&self.data_dir)?;
+        check_storage_dir(&self.data_dir.join("crashes"), &root)?;
+        check_storage_dir(&self.data_dir.join("crashes/by-hash"), &root)?;
+        match std::fs::create_dir(shard) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                check_storage_dir(shard, &root)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn contains_dir(&self, path: &Path) -> io::Result<bool> {
-        // Trust the configured root, but never follow a symlink below it.
+        // Trust the configured root, but check every component below it.
+        let root = fs::metadata(&self.data_dir).await?;
         let mut dir = self.data_dir.clone();
         for part in path
             .strip_prefix(&dir)
@@ -201,11 +250,11 @@ impl StoragePaths {
             };
             dir.push(name);
             match fs::symlink_metadata(&dir).await {
-                Ok(meta) if meta.is_dir() => {}
+                Ok(meta) if meta.is_dir() && same_device(&meta, &root) => {}
                 Ok(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "invalid storage directory",
+                        format!("invalid storage directory: {}", dir.display()),
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -328,6 +377,7 @@ impl StoragePaths {
             }
             check_storage_dir(&path, &root)?;
         }
+        // Sync existing fence markers before fence_state can report them committed.
         for dir in STORAGE_DIRS.into_iter().rev() {
             std::fs::File::open(self.data_dir.join(dir))?.sync_all()?;
         }
@@ -339,49 +389,94 @@ impl StoragePaths {
         self.data_dir.join("purged-sources")
     }
 
-    async fn ensure_fence_root_exists(&self) -> io::Result<()> {
-        match fs::symlink_metadata(self.purged_sources_dir()).await {
-            Ok(meta) if meta.is_dir() => Ok(()),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "purged-sources is not a directory",
-            )),
+    fn fence_digest(project: &str, source: &str) -> [u8; 32] {
+        // Only the digest reaches the filesystem. Retention also looks up
+        // legacy names that are no longer valid for new writes.
+        Sha256::new()
+            .chain_update(project.as_bytes())
+            .chain_update(b"\0")
+            .chain_update(source.as_bytes())
+            .finalize()
+            .into()
+    }
+
+    pub(crate) async fn fence_state(&self, project: &str, source: &str) -> io::Result<FenceState> {
+        let storage = self.clone();
+        let digest = Self::fence_digest(project, source);
+        self.run_blocking(move || {
+            let exists = storage.fence_marker_exists(&storage.purged_sources_dir(), &digest)?;
+            // Read pending after probing the marker: another task may have
+            // created it during the lookup but not yet made it durable.
+            if storage
+                .pending_fences
+                .lock()
+                .map_err(|_| poisoned_fences())?
+                .contains(&digest)
+            {
+                Ok(FenceState::Pending)
+            } else if exists {
+                Ok(FenceState::Committed)
+            } else {
+                Ok(FenceState::None)
+            }
+        })
+        .await
+    }
+
+    fn fence_marker_exists(&self, root: &Path, digest: &[u8; 32]) -> io::Result<bool> {
+        let device = std::fs::metadata(&self.data_dir)?;
+        check_storage_dir(root, &device)?;
+        match check_storage_dir(&root.join(hex::encode(digest)), &device) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    fn source_fence_dir(&self, project: &str, source: &str) -> PathBuf {
-        // Only the digest reaches the filesystem. Retention also looks up
-        // legacy names that are no longer valid for new writes.
-        let digest = Sha256::new()
-            .chain_update(project.as_bytes())
-            .chain_update(b"\0")
-            .chain_update(source.as_bytes())
-            .finalize();
-        self.purged_sources_dir().join(hex::encode(digest))
-    }
-
-    pub(crate) async fn is_source_purged(&self, project: &str, source: &str) -> io::Result<bool> {
-        self.ensure_fence_root_exists().await?;
-        let dir = self.source_fence_dir(project, source);
-        self.contains_dir(&dir).await
-    }
-
+    // Called with the maintenance lock held.
     pub(crate) async fn mark_source_purged(&self, project: &str, source: &str) -> io::Result<()> {
-        self.ensure_fence_root_exists().await?;
-        let dir = self.source_fence_dir(project, source);
-        let exists = self.contains_dir(&dir).await?;
-        let root = self.purged_sources_dir();
+        let storage = self.clone();
+        let digest = Self::fence_digest(project, source);
         self.run_blocking(move || {
+            let root = storage.purged_sources_dir();
+            let exists = storage.fence_marker_exists(&root, &digest)?;
+            let mut pending = storage
+                .pending_fences
+                .lock()
+                .map_err(|_| poisoned_fences())?;
+            if exists && !pending.contains(&digest) {
+                return Ok(());
+            }
+            pending.insert(digest);
+            drop(pending);
+
+            let dir = root.join(hex::encode(digest));
             if !exists {
                 std::fs::create_dir(&dir)?;
             }
-            // Sync both directories on retry: creation may have succeeded
-            // before a previous sync failed.
             sync_directory(&dir)?;
-            sync_directory(&root)
+            #[cfg(test)]
+            if storage
+                .fail_next_fence_sync
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(io::Error::other("injected fence directory sync failure"));
+            }
+            sync_directory(&root)?;
+            storage
+                .pending_fences
+                .lock()
+                .map_err(|_| poisoned_fences())?
+                .remove(&digest);
+            Ok(())
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_fence_sync(&self) {
+        self.fail_next_fence_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn tmp_dir(&self) -> PathBuf {
@@ -429,6 +524,10 @@ impl StoragePaths {
     }
 }
 
+fn poisoned_fences() -> io::Error {
+    io::Error::other("pending source fences lock poisoned")
+}
+
 fn existing_parent(path: &Path) -> Option<&Path> {
     let parent = path.parent()?;
     if parent.as_os_str().is_empty() {
@@ -470,14 +569,7 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
 
 fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    let same_device = metadata.dev() == root.dev();
-    #[cfg(not(unix))]
-    let same_device = {
-        let _ = root;
-        false
-    };
-    if !metadata.is_dir() || !same_device {
+    if !metadata.is_dir() || !same_device(&metadata, root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -487,6 +579,39 @@ fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn same_device(metadata: &std::fs::Metadata, root: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.dev() == root.dev()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, root);
+        false
+    }
+}
+
+fn flat_files<'a>(
+    dir: &Path,
+    root: &'a std::fs::Metadata,
+) -> io::Result<impl Iterator<Item = io::Result<PathBuf>> + use<'a>> {
+    check_storage_dir(dir, root)?;
+    Ok(std::fs::read_dir(dir)?.map(move |entry| {
+        let path = entry?.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || !same_device(&metadata, root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "expected a regular file on the data_dir filesystem: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(path)
+    }))
 }
 
 fn ensure_lowercase_ascii_dir_name(
@@ -771,21 +896,23 @@ mod tests {
         storage.prepare().await.expect("prepare single-level root");
         // Simulate restart after an interrupted prepare: prepare() must stay idempotent.
         storage.prepare().await.expect("re-prepare existing root");
-        assert!(
-            !storage
-                .is_source_purged("detritus", "install-1")
+        assert_eq!(
+            storage
+                .fence_state("detritus", "install-1")
                 .await
-                .expect("unfenced")
+                .expect("unfenced"),
+            FenceState::None
         );
         storage
             .mark_source_purged("detritus", "install-1")
             .await
             .expect("fence source");
-        assert!(
+        assert_eq!(
             storage
-                .is_source_purged("detritus", "install-1")
+                .fence_state("detritus", "install-1")
                 .await
-                .expect("fenced")
+                .expect("fenced"),
+            FenceState::Committed
         );
         let marker = data_dir
             .join("purged-sources")
@@ -844,14 +971,17 @@ mod tests {
                 .await
                 .map_err(StorageError::from)?;
             storage
-                .is_source_purged("detritus", "install-1")
+                .fence_state("detritus", "install-1")
                 .await
                 .map_err(StorageError::from)
         }
         .await;
 
         let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755));
-        assert!(result.expect("traverse-only parent must remain supported"));
+        assert_eq!(
+            result.expect("traverse-only parent must remain supported"),
+            FenceState::Committed
+        );
     }
 
     #[cfg(unix)]
@@ -900,7 +1030,7 @@ mod tests {
             .expect("remove purged-sources");
 
         let lookup = storage
-            .is_source_purged("detritus", "install-1")
+            .fence_state("detritus", "install-1")
             .await
             .expect_err("missing fence root must fail lookup");
         assert_eq!(lookup.kind(), io::ErrorKind::NotFound);

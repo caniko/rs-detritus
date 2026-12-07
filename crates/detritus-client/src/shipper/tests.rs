@@ -124,6 +124,59 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
 }
 
 #[tokio::test]
+async fn stalled_marked_410_body_does_not_block_the_next_report() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let root = tempfile::tempdir().unwrap();
+    let metadata = test_metadata_json();
+    for name in ["01-fenced", "02-live"] {
+        let entry = root.path().join("pending").join(name);
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("metadata.json"), &metadata).unwrap();
+        fs::write(entry.join("dump.bin"), name).unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = async {
+        let mut first = BufReader::new(listener.accept().await.unwrap().0);
+        read_upload_request(&mut first).await;
+        first.get_mut().write_all(
+            b"HTTP/1.1 410 Gone\r\nx-detritus-error: source_purged\r\nContent-Length: 100\r\n\r\n",
+        ).await.unwrap();
+        // Keep the first socket open without sending any body. Only answer
+        // the next report when the shipper makes progress on a new socket.
+        let mut second = BufReader::new(listener.accept().await.unwrap().0);
+        read_upload_request(&mut second).await;
+        second
+            .get_mut()
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        drop(first);
+    };
+    crate::install_default_crypto_provider();
+    let shipper = CrashShipper::with_client(reqwest::Client::new(), SecretString::from("token"));
+    let ((), shipped) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, shipper.ship_pending(root.path(), endpoint))
+    })
+    .await
+    .expect("stalled 410 body must not block shipping");
+    assert_eq!(shipped.unwrap(), 1);
+    assert!(!root.path().join("pending/01-fenced").exists());
+    assert!(!root.path().join("sent/01-fenced").exists());
+    assert_eq!(
+        pending_entries(&root.path().join("discarded")).unwrap(),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        fs::read(root.path().join("sent/02-live/dump.bin")).unwrap(),
+        b"02-live"
+    );
+}
+
+#[tokio::test]
 async fn bare_410_without_detritus_marker_keeps_pending_report() {
     let root = tempfile::tempdir().unwrap();
     let entry = root.path().join("pending/01-live");
@@ -179,27 +232,13 @@ fn serve_uploads_list(
     listener: tokio::net::TcpListener,
     statuses: Vec<&'static str>,
 ) -> tokio::task::JoinHandle<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
     tokio::spawn(async move {
         // A second TCP connection is deliberately never accepted.
         let (socket, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(socket);
         for status in statuses {
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((key, value)) = line.split_once(':')
-                    && key.eq_ignore_ascii_case("content-length")
-                {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            reader.read_exact(&mut body).await.unwrap();
+            read_upload_request(&mut reader).await;
             reader
                 .get_mut()
                 .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 8\r\n\r\n").as_bytes())
@@ -210,6 +249,27 @@ fn serve_uploads_list(
             reader.get_mut().write_all(b"response").await.unwrap();
         }
     })
+}
+
+async fn read_upload_request(reader: &mut tokio::io::BufReader<tokio::net::TcpStream>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let mut length = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).await.unwrap();
 }
 
 #[tokio::test]
