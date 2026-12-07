@@ -232,6 +232,8 @@ async fn ship_pending_with_client(
     let _lock = SpoolLock::acquire(spool_dir)?;
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
+    let discarded = spool_dir.join("discarded");
+    cleanup_discarded(&discarded)?;
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
     cleanup_sent(&sent, DEFAULT_SENT_RETENTION_DAYS)?;
@@ -239,7 +241,7 @@ async fn ship_pending_with_client(
     let mut shipped = 0;
     for entry in pending_entries(&pending)? {
         if matches!(
-            ship_one(&entry, &sent, endpoint, token, config, client).await?,
+            ship_one(&entry, &sent, &discarded, endpoint, token, config, client).await?,
             UploadOutcome::Accepted
         ) {
             shipped += 1;
@@ -315,6 +317,8 @@ async fn ship_stored_with_client(
     let _lock = SpoolLock::acquire(spool_dir)?;
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
+    let discarded = spool_dir.join("discarded");
+    cleanup_discarded(&discarded)?;
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
 
@@ -323,7 +327,7 @@ async fn ship_stored_with_client(
     for entry in pending_entries(&pending)? {
         let (endpoint, retention_days) = resolve_stored_endpoint(&entry)?;
         if matches!(
-            ship_one(&entry, &sent, &endpoint, token, config, client).await?,
+            ship_one(&entry, &sent, &discarded, &endpoint, token, config, client).await?,
             UploadOutcome::Accepted
         ) {
             record_retention(&mut max_retention_days, retention_days);
@@ -348,6 +352,25 @@ fn pending_entries(pending: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+fn cleanup_discarded(discarded: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(discarded) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(io::Error::other("discarded spool path is not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let entries = fs::read_dir(discarded)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 enum UploadOutcome {
     Accepted,
     Gone,
@@ -356,6 +379,7 @@ enum UploadOutcome {
 async fn ship_one(
     entry: &Path,
     sent: &Path,
+    discarded: &Path,
     endpoint: &Url,
     token: &SecretString,
     config: &ShipConfig,
@@ -364,7 +388,10 @@ async fn ship_one(
     let envelope = read_envelope(entry)?;
     let outcome = post_envelope(endpoint, token, &envelope, config, client).await?;
     if matches!(outcome, UploadOutcome::Gone) {
-        fs::remove_dir_all(entry)?;
+        fs::create_dir_all(discarded)?;
+        let destination = discarded.join(uuid::Uuid::new_v4().to_string());
+        fs::rename(entry, &destination)?;
+        fs::remove_dir_all(destination)?;
         tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
         return Ok(outcome);
     }

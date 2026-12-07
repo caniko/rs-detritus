@@ -149,7 +149,8 @@ fn invalid_protocol_metadata_and_grpc_statuses_have_stable_error_codes() {
 async fn writer_shutdown_drains_all_records_and_reuses_source_channel() {
     let dir = tempfile::tempdir().unwrap();
     let storage = StoragePaths::new(dir.path().to_owned());
-    let pool = LogWriterPool::new(storage.clone(), Arc::new(storage.lock_exclusive().unwrap()));
+    let lock = Arc::new(storage.lock_exclusive().unwrap());
+    let pool = LogWriterPool::new(storage.clone().with_root_lock(lock));
     let source = SourceKey::new("tests".into(), "install".into()).unwrap();
     let sender = pool.sender_for(source.clone()).await.unwrap();
     assert!(sender.same_channel(&pool.sender_for(source.clone()).await.unwrap()));
@@ -170,7 +171,7 @@ async fn writer_shutdown_drains_all_records_and_reuses_source_channel() {
     for (index, line) in lines.iter().enumerate() {
         assert_eq!(line["sequence"], index);
     }
-    flush_file(None).await.unwrap();
+    flush_file(&storage, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -207,7 +208,8 @@ async fn utf8_schema_errors_are_bounded_without_panicking_or_writing_records() {
     }]);
     let token = store.authenticate("secret-token").unwrap();
     let storage = StoragePaths::new(dir.path().to_path_buf());
-    let pool = LogWriterPool::new(storage.clone(), Arc::new(storage.lock_exclusive().unwrap()));
+    let lock = Arc::new(storage.lock_exclusive().unwrap());
+    let pool = LogWriterPool::new(storage.clone().with_root_lock(lock));
     let handler = LogsHandler::new(
         pool.clone(),
         RateLimiter::new(crate::RateLimitConfig::default()),
@@ -255,7 +257,7 @@ async fn fenced_resource_rejects_entire_batch_before_enqueue() {
     storage.prepare().await.unwrap();
     storage.mark_source_purged("tests", "purged").await.unwrap();
     let root_lock = Arc::new(storage.lock_exclusive().unwrap());
-    let pool = LogWriterPool::new(storage, root_lock);
+    let pool = LogWriterPool::new(storage.with_root_lock(root_lock));
     let handler = LogsHandler::new(
         pool.clone(),
         RateLimiter::new(crate::RateLimitConfig::default()),
@@ -311,7 +313,7 @@ async fn rate_limited_batch_does_not_wait_for_maintenance() {
     let root_lock = Arc::new(storage.lock_exclusive().unwrap());
     let maintenance = Arc::new(Mutex::new(()));
     let handler = LogsHandler::new(
-        LogWriterPool::new(storage, root_lock),
+        LogWriterPool::new(storage.with_root_lock(root_lock)),
         RateLimiter::new(crate::RateLimitConfig {
             logs_per_minute: 0,
             logs_burst: 1,

@@ -5,11 +5,13 @@ use crate::{
     rate_limit::{RateLimitConfig, RateLimiter},
     schemas::SchemaRegistry,
 };
+use tokio::fs;
 
 async fn setup(root: &std::path::Path) -> (AppState, TokenContext, Vec<u8>) {
     let storage = StoragePaths::new(root.to_owned());
     storage.prepare().await.unwrap();
     let root_lock = std::sync::Arc::new(storage.lock_exclusive().unwrap());
+    let storage = storage.with_root_lock(root_lock);
     let token = TokenStore::for_tests(vec![TestToken {
         id: "test".into(),
         secret_hash: include_str!("../../tests/fixtures/legacy-token.phc")
@@ -38,8 +40,7 @@ async fn setup(root: &std::path::Path) -> (AppState, TokenContext, Vec<u8>) {
     );
     (
         AppState {
-            writers: crate::logs::LogWriterPool::new(storage.clone(), root_lock.clone()),
-            root_lock,
+            writers: crate::logs::LogWriterPool::new(storage.clone()),
             storage,
             max_dump_bytes: 100,
             rate_limiter: RateLimiter::new(RateLimitConfig {

@@ -48,10 +48,11 @@ Every request except `/healthz` and `/metrics` requires `Authorization: Bearer <
 ## Storage requirements
 
 Run only one `detritusd` instance per `--data-dir`. Startup requires a
-case-sensitive Unix filesystem that supports directory `fsync`. The server holds
-an exclusive advisory lock on the data directory itself until shutdown finishes
-and refuses to start on a case-insensitive volume so distinct `project` or
-`source_id` names cannot alias in `logs/` or `crashes/by-source/`.
+case-sensitive Unix filesystem that supports directory `fsync`. On macOS, use
+a case-sensitive APFS volume. The server holds an exclusive advisory lock on
+the data directory itself until shutdown finishes. Both `project` and
+`source_id` path components must be ASCII; UUID source IDs must be lowercase
+and hyphenated.
 
 To create `--data-dir` at startup, the server needs a readable, writable,
 searchable parent directory that already exists. A pre-provisioned data
@@ -141,6 +142,8 @@ only by the target source are removed before its crash indexes. If deletion
 fails, the fence stays in place and retention keeps any remaining crash indexes
 for the retry. Retry the same request after fixing the storage error or
 repairing an unreadable index.
+Purging a UUID also removes logs and crash indexes filed under older spellings
+of that UUID in the same project.
 
 Purge does not sweep staging files left in `tmp/` by an abrupt crash.
 

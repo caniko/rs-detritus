@@ -81,7 +81,6 @@ pub(crate) struct AppState {
     pub(crate) schema_registry: SchemaRegistry,
     pub(crate) writers: LogWriterPool,
     pub(crate) maintenance: Arc<Mutex<()>>,
-    pub(crate) root_lock: Arc<std::fs::File>,
 }
 
 /// Runs a Detritus server until the process receives Ctrl-C or, on Unix, SIGTERM.
@@ -135,20 +134,19 @@ pub async fn serve_with_shutdown(
 ) -> Result<(), ServerError> {
     let storage = StoragePaths::new(config.data_dir);
     storage.ensure_root_dir().await?;
-    let root_lock = Arc::new(storage.lock_exclusive().map_err(StorageError::from)?);
-    // Keep ownership even if startup is cancelled while blocking I/O is running.
-    let (setup_storage, setup_lock) = (storage.clone(), root_lock.clone());
-    tokio::task::spawn_blocking(move || {
-        let _root_lock = setup_lock;
-        setup_storage.prepare_subdirs()?;
-        setup_storage.verify_case_sensitive()
-    })
-    .await
-    .map_err(|error| StorageError::from(std::io::Error::other(error)))?
-    .map_err(StorageError::from)?;
+    let lock = Arc::new(storage.lock_exclusive().map_err(StorageError::from)?);
+    let storage = storage.with_root_lock(lock);
+    let setup_storage = storage.clone();
+    storage
+        .run_blocking(move || {
+            setup_storage.prepare_subdirs()?;
+            setup_storage.verify_case_sensitive()
+        })
+        .await
+        .map_err(StorageError::from)?;
     let metrics = Metrics::new()?;
     let rate_limiter = RateLimiter::new(config.rate_limit);
-    let writers = LogWriterPool::new(storage.clone(), root_lock.clone());
+    let writers = LogWriterPool::new(storage.clone());
     // ponytail: one storage lock delays publication during a full sweep;
     // use finer-grained locking and reference tracking if sweeps get slow.
     let maintenance = Arc::new(Mutex::new(()));
@@ -159,7 +157,6 @@ pub async fn serve_with_shutdown(
         metrics.clone(),
         maintenance.clone(),
         shutdown_rx,
-        root_lock.clone(),
     );
     let app = app(
         AppState {
@@ -170,7 +167,6 @@ pub async fn serve_with_shutdown(
             schema_registry: config.schema_registry,
             writers: writers.clone(),
             maintenance: maintenance.clone(),
-            root_lock,
         },
         config.token_store,
     );

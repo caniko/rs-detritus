@@ -13,14 +13,15 @@
 
 `<source-id>` is the `SourceId.install_id` UUID. Project, platform, version, and install ID are still preserved inside crash metadata and the required OTLP resource attributes.
 
-Each `--data-dir` belongs to one running server. At startup, the server requires
-Unix directory `fsync`, verifies that `--data-dir` is on a case-sensitive
-filesystem, and takes an exclusive advisory lock on the data directory itself.
-The parent must already exist before startup.
+Each `--data-dir` belongs to one running server. `detritusd` requires a
+case-sensitive Unix filesystem that supports directory `fsync`. On macOS, use
+a case-sensitive APFS volume. At startup, the server verifies case sensitivity
+and takes an exclusive advisory lock on the data directory itself. The parent
+must already exist.
 
-Refusing case-insensitive volumes prevents `logs/<project>/<source-id>` and
-`crashes/by-source/<project>/<source-id>` from aliasing distinct sources, and
-`purged-sources/<sha256>/` also encodes fence keys unambiguously.
+`project` and `source_id` path components must be ASCII. Use lowercase,
+hyphenated spelling for UUIDs. These rules prevent distinct sources from
+sharing a path through case folding, Unicode normalization, or UUID aliases.
 
 ## Logs
 

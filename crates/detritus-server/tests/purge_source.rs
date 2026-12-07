@@ -181,6 +181,55 @@ async fn purge_counts_only_target_files_and_preserves_shared_blobs() {
 }
 
 #[tokio::test]
+async fn purge_counts_canonical_and_legacy_uuid_directories() {
+    let server = TestServer::start(true, "detritus/").await;
+    let root = server.root.path();
+    let canonical = "abcdef01-2345-6789-abcd-ef0123456789";
+    let spellings = [
+        canonical,
+        "ABCDEF01-2345-6789-ABCD-EF0123456789",
+        "abcdef0123456789abcdef0123456789",
+    ];
+    let dump = "ab".repeat(32);
+    let shared = "cd".repeat(32);
+    let private_blob = root.join(format!("crashes/by-hash/ab/{dump}.bin"));
+    let shared_blob = root.join(format!("crashes/by-hash/cd/{shared}.bin"));
+    write(&private_blob, b"private").await;
+    write(&shared_blob, b"shared").await;
+    let logs = |source| root.join(format!("logs/{PROJECT}/{source}"));
+    let indexes = |source| root.join(format!("crashes/by-source/{PROJECT}/{source}"));
+    let index = json!({"dump": {"sha256": dump}, "attachments": [{"sha256": shared}]}).to_string();
+    for source in spellings {
+        write(&logs(source).join("records.ndjson"), source.as_bytes()).await;
+        write(&indexes(source).join("crash.json"), index.as_bytes()).await;
+    }
+    let surviving_index = indexes(B).join("survivor.json");
+    write(
+        &surviving_index,
+        json!({"dump": {"sha256": shared}}).to_string().as_bytes(),
+    )
+    .await;
+
+    let bytes = spellings
+        .iter()
+        .map(|name| name.len() + index.len())
+        .sum::<usize>()
+        + b"private".len();
+    assert_eq!(
+        server.purge_ok(canonical).await,
+        json!({"logs_deleted": 3, "indexes_deleted": 3, "blobs_deleted": 1, "bytes_freed": bytes}),
+    );
+    for source in spellings {
+        assert!(!logs(source).exists());
+        assert!(!indexes(source).exists());
+    }
+    assert!(!private_blob.exists());
+    assert!(surviving_index.exists());
+    assert_eq!(fs::read(shared_blob).await.unwrap(), b"shared");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn purge_can_retry_after_a_corrupt_surviving_index_is_repaired() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
@@ -229,12 +278,14 @@ async fn purge_can_retry_after_a_corrupt_surviving_index_is_repaired() {
 async fn purge_retries_blob_removal_after_restart_without_losing_indexes() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
+    let source = "abcdef01-2345-6789-abcd-ef0123456789";
+    let legacy = "ABCDEF01-2345-6789-ABCD-EF0123456789";
     let [removed, blocked] = ["11", "22"].map(|byte| byte.repeat(32));
     let removed_shard = root.join("crashes/by-hash/11");
     fs::create_dir(&removed_shard).await.unwrap();
     let blocked_blob = root.join(format!("crashes/by-hash/22/{blocked}.bin"));
     fs::create_dir_all(&blocked_blob).await.unwrap();
-    let index = root.join(format!("crashes/by-source/{PROJECT}/{A}/crash.json"));
+    let index = root.join(format!("crashes/by-source/{PROJECT}/{legacy}/crash.json"));
     write(
         &index,
         json!({"dump": {"sha256": removed}, "attachments": [{"sha256": blocked}]})
@@ -248,10 +299,10 @@ async fn purge_retries_blob_removal_after_restart_without_losing_indexes() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
-    let log = root.join(format!("logs/{PROJECT}/{A}/one.ndjson"));
+    let log = root.join(format!("logs/{PROJECT}/{legacy}/one.ndjson"));
     write(&log, b"one\n").await;
     assert_eq!(
-        server.purge(PROJECT, A, Some(BEARER)).await.status(),
+        server.purge(PROJECT, source, Some(BEARER)).await.status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(!log.exists());
@@ -263,11 +314,18 @@ async fn purge_retries_blob_removal_after_restart_without_losing_indexes() {
         .await
         .unwrap();
     assert_eq!(
-        logs.export(log_request(A, 1)).await.unwrap_err().code(),
+        logs.export(log_request(source, 1))
+            .await
+            .unwrap_err()
+            .code(),
         tonic::Code::FailedPrecondition
     );
     drop(logs);
-    let stats = server.purge_ok(A).await;
+    assert!(
+        index.exists(),
+        "retention must preserve the expired legacy index"
+    );
+    let stats = server.purge_ok(source).await;
     assert_eq!(stats["blobs_deleted"], 1);
     assert_eq!(stats["indexes_deleted"], 1);
     assert!(!index.exists());

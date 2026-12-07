@@ -52,6 +52,9 @@ async fn stored_config_discards_fenced_crash_and_ships_next_entry() {
 
 async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     let root = tempfile::tempdir().unwrap();
+    let residue = root.path().join("discarded/01-fenced");
+    fs::create_dir_all(&residue).unwrap();
+    fs::write(residue.join("dump.bin"), b"partially removed report").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint: Url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
@@ -89,6 +92,12 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     .unwrap();
     server.await.unwrap();
     assert_eq!(shipped, 1);
+    assert!(
+        fs::read_dir(root.path().join("discarded"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     assert!(!root.path().join("pending/01-fenced").exists());
     assert!(!root.path().join("sent/01-fenced").exists());
     assert!(!root.path().join("pending/02-live").exists());

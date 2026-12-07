@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -16,7 +16,6 @@ use multer::Field;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::{fs, io::AsyncWriteExt};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -24,7 +23,7 @@ use crate::{
     auth::TokenContext,
     schemas::{SchemaError, SchemaKind},
     server::AppState,
-    storage::{SourceKey, StorageError, StoragePaths},
+    storage::{SourceKey, StorageError, StoragePaths, sync_directory},
 };
 
 const METADATA_MAX_BYTES: u64 = 64 * 1024;
@@ -147,8 +146,13 @@ async fn crashes_inner(
     // Read the request into private staging before taking the maintenance lock
     // so slow uploads cannot block purges or retention sweeps.
     let tmp = state.storage.tmp_dir();
-    fs::create_dir_all(&tmp).await?;
-    let staging = tempfile::tempdir_in(tmp)?;
+    let staging = state
+        .storage
+        .run_blocking(move || {
+            std::fs::create_dir_all(&tmp)?;
+            tempfile::tempdir_in(tmp)
+        })
+        .await?;
     let mut dump = None;
     let mut attachments = Vec::new();
 
@@ -169,7 +173,9 @@ async fn crashes_inner(
                         "dump part must appear exactly once".to_owned(),
                     ));
                 }
-                dump = Some(stage_blob(staging.path(), field, state.max_dump_bytes).await?);
+                dump = Some(
+                    stage_blob(&state.storage, staging.path(), field, state.max_dump_bytes).await?,
+                );
             }
             name if name.starts_with("attach:") => {
                 let key = name
@@ -180,7 +186,8 @@ async fn crashes_inner(
                     || "application/octet-stream".to_owned(),
                     ToString::to_string,
                 );
-                let blob = stage_blob(staging.path(), field, state.max_dump_bytes).await?;
+                let blob =
+                    stage_blob(&state.storage, staging.path(), field, state.max_dump_bytes).await?;
                 attachments.push((key, content_type, blob));
             }
             _ => return Err(CrashError::BadRequest(format!("unexpected part `{name}`"))),
@@ -190,14 +197,11 @@ async fn crashes_inner(
     let dump = dump.ok_or(CrashError::MissingPart("dump"))?;
     let guard = state.maintenance.clone().lock_owned().await;
     let storage = state.storage.clone();
-    let root_lock = state.root_lock.clone();
     let dump = tokio::spawn(
         async move {
             // Publish blobs and their index within the same lock, including if
             // the client disconnects. A blob snapshot alone misses this race.
             let _guard = guard;
-            let _root_lock = root_lock;
-            let staging = staging;
             check_purge_fence(&storage, &source).await?;
             let dump = dump.publish(&storage).await?;
             let mut pointers = Vec::with_capacity(attachments.len());
@@ -213,7 +217,7 @@ async fn crashes_inner(
                     content_encoding: pointer.content_encoding,
                 });
             }
-            write_index(&storage, staging.path(), &source, metadata, &dump, pointers).await?;
+            write_index(&storage, staging, &source, metadata, &dump, pointers).await?;
             Ok::<_, CrashError>(dump)
         }
         .in_current_span(),
@@ -279,6 +283,7 @@ impl StagedBlob {
 }
 
 async fn stage_blob(
+    storage: &StoragePaths,
     staging: &Path,
     mut field: Field<'_>,
     max_bytes: u64,
@@ -291,7 +296,10 @@ async fn stage_blob(
         .map(str::to_owned);
 
     let tmp_path = staging.join(format!("{}.tmp", Uuid::new_v4()));
-    let mut file = fs::File::create(&tmp_path).await?;
+    let path = tmp_path.clone();
+    let mut file = storage
+        .run_blocking(move || std::fs::File::create(path))
+        .await?;
     let mut hasher = Sha256::new();
     let mut len = 0_u64;
 
@@ -301,11 +309,15 @@ async fn stage_blob(
             return Err(CrashError::PayloadTooLarge { max: max_bytes });
         }
         hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        file = storage
+            .run_blocking(move || {
+                file.write_all(&chunk)?;
+                Ok(file)
+            })
+            .await?;
     }
 
-    file.flush().await?;
-    file.sync_all().await?;
+    storage.run_blocking(move || file.sync_all()).await?;
     Ok(StagedBlob {
         tmp_path,
         sha256: hex::encode(hasher.finalize()),
@@ -320,39 +332,37 @@ async fn finalize_blob(
     sha256: &str,
 ) -> Result<(String, bool), CrashError> {
     let dest = storage.blob_path(sha256);
-    let parent = dest
-        .parent()
-        .ok_or_else(|| io::Error::other("crash blob path missing parent"))?;
-    fs::create_dir_all(parent).await?;
+    let path = dest.clone();
+    let dedup = storage
+        .run_blocking(move || {
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("crash blob path missing parent"))?;
+            std::fs::create_dir_all(parent)?;
 
-    let dedup = if fs::try_exists(&dest).await? {
-        fs::remove_file(&temp_path).await?;
-        true
-    } else {
-        match fs::hard_link(&temp_path, &dest).await {
-            Ok(()) => {
-                fs::remove_file(&temp_path).await?;
-                false
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                fs::remove_file(&temp_path).await?;
+            let dedup = if path.try_exists()? {
                 true
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path).await;
-                return Err(error.into());
-            }
-        }
-    };
+            } else {
+                match std::fs::hard_link(&temp_path, &path) {
+                    Ok(()) => false,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => true,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(error);
+                    }
+                }
+            };
+            std::fs::remove_file(&temp_path)?;
 
-    // Sync the shard directory and `crashes/by-hash` before publishing the
-    // index, including on dedup retries in case an earlier attempt linked
-    // before syncing.
-    crate::storage::sync_directory(parent).await?;
-    if let Some(by_hash) = parent.parent() {
-        crate::storage::sync_directory(by_hash).await?;
-    }
-
+            // Sync the shard and its parent on dedup retries too: an earlier
+            // attempt may have linked the blob without syncing it.
+            sync_directory(parent)?;
+            if let Some(by_hash) = parent.parent() {
+                sync_directory(by_hash)?;
+            }
+            Ok(dedup)
+        })
+        .await?;
     let relative = storage
         .relative_to_data_dir(&dest)
         .to_string_lossy()
@@ -362,7 +372,7 @@ async fn finalize_blob(
 
 async fn write_index(
     storage: &StoragePaths,
-    staging: &Path,
+    staging: tempfile::TempDir,
     source: &SourceKey,
     metadata: CrashMetadata,
     dump: &BlobPointer,
@@ -370,10 +380,6 @@ async fn write_index(
 ) -> Result<(), CrashError> {
     let timestamp = metadata.timestamp.format("%Y%m%dT%H%M%S%.fZ").to_string();
     let path = storage.index_path(source, &timestamp, &dump.sha256);
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("crash index path missing parent"))?;
-    fs::create_dir_all(parent).await?;
     let index = CrashIndex {
         metadata,
         dump: BlobPointer {
@@ -386,20 +392,29 @@ async fn write_index(
         attachments,
     };
     let encoded = serde_json::to_vec_pretty(&index)?;
-    let tmp = staging.join("index.json");
-    let mut file = fs::File::create(&tmp).await?;
-    file.write_all(&encoded).await?;
-    file.flush().await?;
-    file.sync_all().await?;
-    drop(file);
-    fs::rename(tmp, &path).await?;
     let indexes_root = storage.indexes_dir();
-    for dir in parent.ancestors() {
-        crate::storage::sync_directory(dir).await?;
-        if dir == indexes_root {
-            break;
-        }
-    }
+    storage
+        .run_blocking(move || {
+            let staging = staging;
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("crash index path missing parent"))?;
+            std::fs::create_dir_all(parent)?;
+            let tmp = staging.path().join("index.json");
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(tmp, &path)?;
+            for dir in parent.ancestors() {
+                sync_directory(dir)?;
+                if dir == indexes_root {
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .await?;
     Ok(())
 }
 

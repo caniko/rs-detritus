@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::{
     io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::NaiveDate;
@@ -54,12 +55,52 @@ impl SourceKey {
 #[derive(Debug, Clone)]
 pub struct StoragePaths {
     data_dir: PathBuf,
+    root_lock: Option<Arc<std::fs::File>>,
 }
 
 impl StoragePaths {
     /// Creates storage paths rooted at `data_dir`.
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            root_lock: None,
+        }
+    }
+
+    pub(crate) fn with_root_lock(mut self, lock: Arc<std::fs::File>) -> Self {
+        self.root_lock = Some(lock);
+        self
+    }
+
+    pub(crate) async fn run_blocking<T, F>(&self, op: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        // A running blocking task survives cancellation of its async caller.
+        let lock = self.root_lock.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            op()
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub(crate) async fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        self.run_blocking(move || std::fs::remove_file(path)).await
+    }
+
+    pub(crate) async fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        self.run_blocking(move || std::fs::remove_dir_all(path))
+            .await
+    }
+
+    pub(crate) async fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_owned();
+        self.run_blocking(move || sync_directory(&path)).await
     }
 
     /// Returns the storage root directory.
@@ -109,22 +150,9 @@ impl StoragePaths {
             check_storage_dir(&self.data_dir.join(dir), &root)?;
         }
 
-        let pairs = [
-            (
-                format!(".case-probe-{token}-a"),
-                format!(".case-probe-{token}-A"),
-            ),
-            (
-                format!(".case-probe-{token}-café"),
-                format!(".case-probe-{token}-cafe\u{301}"),
-            ),
-        ];
-        let probe = |dir: &Path| {
-            for (name, alias) in &pairs {
-                verify_case_sensitive_in(dir, name, alias)?;
-            }
-            Ok::<(), io::Error>(())
-        };
+        let name = format!(".case-probe-{token}-a");
+        let alias = format!(".case-probe-{token}-A");
+        let probe = |dir: &Path| verify_case_sensitive_in(dir, &name, &alias);
         probe(&self.data_dir)?;
         probe(&self.tmp_dir())?;
         probe(&self.purged_sources_dir())?;
@@ -169,6 +197,38 @@ impl StoragePaths {
         Ok(true)
     }
 
+    /// Finds exact source directories and legacy spellings of the same UUID.
+    pub(crate) async fn matching_source_dirs(&self, canonical: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        if self.contains_dir(canonical).await? {
+            dirs.push(canonical.to_owned());
+        }
+        let name = canonical.file_name().and_then(|name| name.to_str());
+        let Some(uuid) = name.and_then(|name| uuid::Uuid::try_parse(name).ok()) else {
+            return Ok(dirs);
+        };
+        let project = canonical
+            .parent()
+            .expect("source directory includes its project");
+        if !self.contains_dir(project).await? {
+            return Ok(dirs);
+        }
+        let mut entries = fs::read_dir(project).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let filename = entry.file_name();
+            if let Some(alias) = filename.to_str()
+                && Some(alias) != name
+                && uuid::Uuid::try_parse(alias) == Ok(uuid)
+            {
+                let path = entry.path();
+                if self.contains_dir(&path).await? {
+                    dirs.push(path);
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
     /// Creates the base storage directory tree.
     ///
     /// If `data_dir` does not exist yet, its parent directory must already exist
@@ -181,9 +241,7 @@ impl StoragePaths {
     pub async fn prepare(&self) -> Result<(), StorageError> {
         self.ensure_root_dir().await?;
         let storage = self.clone();
-        tokio::task::spawn_blocking(move || storage.prepare_subdirs())
-            .await
-            .map_err(io::Error::other)??;
+        self.run_blocking(move || storage.prepare_subdirs()).await?;
         Ok(())
     }
 
@@ -270,34 +328,38 @@ impl StoragePaths {
         }
     }
 
-    fn source_fence_dir(&self, project: &str, source: &str) -> io::Result<PathBuf> {
-        validate_component("project", project).map_err(io::Error::other)?;
-        validate_component("source", source).map_err(io::Error::other)?;
+    fn source_fence_dir(&self, project: &str, source: &str) -> PathBuf {
+        // Only the digest reaches the filesystem. Retention also looks up
+        // legacy names that are no longer valid for new writes.
         let digest = Sha256::new()
             .chain_update(project.as_bytes())
             .chain_update(b"\0")
             .chain_update(source.as_bytes())
             .finalize();
-        Ok(self.purged_sources_dir().join(hex::encode(digest)))
+        self.purged_sources_dir().join(hex::encode(digest))
     }
 
     pub(crate) async fn is_source_purged(&self, project: &str, source: &str) -> io::Result<bool> {
         self.ensure_fence_root_exists().await?;
-        let dir = self.source_fence_dir(project, source)?;
+        let dir = self.source_fence_dir(project, source);
         self.contains_dir(&dir).await
     }
 
     pub(crate) async fn mark_source_purged(&self, project: &str, source: &str) -> io::Result<()> {
         self.ensure_fence_root_exists().await?;
-        let dir = self.source_fence_dir(project, source)?;
-        if !self.contains_dir(&dir).await? {
-            fs::create_dir(&dir).await?;
-        }
-        // Sync both directories even on retry: the marker may already exist
-        // after a failed sync.
-        sync_directory(&dir).await?;
-        sync_directory(&self.purged_sources_dir()).await?;
-        Ok(())
+        let dir = self.source_fence_dir(project, source);
+        let exists = self.contains_dir(&dir).await?;
+        let root = self.purged_sources_dir();
+        self.run_blocking(move || {
+            if !exists {
+                std::fs::create_dir(&dir)?;
+            }
+            // Sync both directories on retry: creation may have succeeded
+            // before a previous sync failed.
+            sync_directory(&dir)?;
+            sync_directory(&root)
+        })
+        .await
     }
 
     pub(crate) fn tmp_dir(&self) -> PathBuf {
@@ -369,8 +431,19 @@ async fn open_directory_for_sync(path: &Path) -> io::Result<fs::File> {
     }
 }
 
-pub(crate) async fn sync_directory(path: &Path) -> io::Result<()> {
-    open_directory_for_sync(path).await?.sync_all().await
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "durable directory sync requires Unix",
+        ))
+    }
 }
 
 fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
@@ -420,7 +493,7 @@ fn verify_case_sensitive_in(dir: &Path, name: &str, alias: &str) -> io::Result<(
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "storage filesystem aliases case or Unicode normalization in {}",
+                "storage filesystem is not case-sensitive in {}",
                 dir.display()
             ),
         )),
@@ -434,7 +507,7 @@ fn verify_case_sensitive_in(dir: &Path, name: &str, alias: &str) -> io::Result<(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {
-    /// Storage path component was not a valid single name of at most 255 bytes.
+    /// Storage path component was not a valid single ASCII name of at most 255 bytes.
     #[error("invalid storage path component `{name}`: `{value}`")]
     InvalidComponent { name: &'static str, value: String },
     /// Filesystem operation failed.
@@ -444,6 +517,7 @@ pub enum StorageError {
 
 pub(crate) fn validate_component(name: &'static str, value: &str) -> Result<(), StorageError> {
     let invalid = value.len() > 255
+        || !value.is_ascii()
         || value.contains(['/', '\\', '\0'])
         || !matches!(
             Path::new(value).components().next(),
@@ -511,6 +585,76 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn source_key_rejects_non_ascii_components() {
+        for value in ["café", "cafe\u{301}"] {
+            assert!(matches!(
+                SourceKey::new(value.into(), "install".into()),
+                Err(StorageError::InvalidComponent {
+                    name: "project",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                SourceKey::new("detritus".into(), value.into()),
+                Err(StorageError::InvalidComponent {
+                    name: "source_id",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_flight_blocking_operation_keeps_root_locked_after_runtime_shutdown() {
+        use std::{sync::mpsc, time::Duration};
+
+        let root = tempfile::tempdir().unwrap();
+        let contender = StoragePaths::new(root.path().to_owned());
+        let lock = Arc::new(contender.lock_exclusive().unwrap());
+        let storage = contender.clone().with_root_lock(lock.clone());
+        drop(lock);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        let task = runtime.spawn(async move {
+            storage
+                .run_blocking(move || {
+                    started.send(()).unwrap();
+                    wait_for_release
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        runtime.block_on(wait_for_start).unwrap();
+        task.abort();
+        assert!(runtime.block_on(task).unwrap_err().is_cancelled());
+        runtime.shutdown_background();
+        assert_eq!(
+            contender.lock_exclusive().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        release.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match contender.lock_exclusive() {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "root lock leaked");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("unexpected lock error: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -597,8 +741,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let storage = StoragePaths::new(root.path().to_path_buf());
         storage.prepare().await.unwrap();
-        let upper = storage.source_fence_dir("Detritus", "Install-A").unwrap();
-        let lower = storage.source_fence_dir("detritus", "install-a").unwrap();
+        let upper = storage.source_fence_dir("Detritus", "Install-A");
+        let lower = storage.source_fence_dir("detritus", "install-a");
         assert_ne!(upper, lower);
         storage
             .mark_source_purged("Detritus", "Install-A")
@@ -621,7 +765,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn filesystem_probes_reject_case_and_normalization_aliases_and_clean_up() {
+    async fn filesystem_probe_rejects_case_alias_and_cleans_up() {
         let root = tempfile::tempdir().unwrap();
         let storage = StoragePaths::new(root.path().to_path_buf());
         storage.prepare().await.unwrap();
@@ -629,15 +773,13 @@ mod tests {
 
         // Make the alternate lookup resolve on a filesystem that normally
         // distinguishes the spellings, without requiring a separate mount.
-        for (name, alias) in [("-a", "-A"), ("-café", "-cafe\u{301}")] {
-            let path = storage.tmp_dir().join(alias);
-            fs::write(&path, b"alias target").await.unwrap();
-            let error = verify_case_sensitive_in(&storage.tmp_dir(), name, alias).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-            assert!(!storage.tmp_dir().join(name).exists());
-            assert_eq!(fs::read(&path).await.unwrap(), b"alias target");
-            fs::remove_file(path).await.unwrap();
-        }
+        let path = storage.tmp_dir().join("-A");
+        fs::write(&path, b"alias target").await.unwrap();
+        let error = verify_case_sensitive_in(&storage.tmp_dir(), "-a", "-A").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!storage.tmp_dir().join("-a").exists());
+        assert_eq!(fs::read(&path).await.unwrap(), b"alias target");
+        fs::remove_file(path).await.unwrap();
         assert!(
             std::fs::read_dir(storage.tmp_dir())
                 .unwrap()
@@ -663,18 +805,13 @@ mod tests {
         ] {
             let dir = root.path().join(relative);
             fs::create_dir_all(&dir).await.unwrap();
-            for alias in [".case-probe-test-A", ".case-probe-test-cafe\u{301}"] {
-                fs::write(dir.join(alias), b"alias target").await.unwrap();
-                let error = storage
-                    .verify_case_sensitive_with_token("test")
-                    .unwrap_err();
-                assert_eq!(
-                    error.kind(),
-                    io::ErrorKind::Unsupported,
-                    "{relative}/{alias}"
-                );
-                fs::remove_file(dir.join(alias)).await.unwrap();
-            }
+            let alias = dir.join(".case-probe-test-A");
+            fs::write(&alias, b"alias target").await.unwrap();
+            let error = storage
+                .verify_case_sensitive_with_token("test")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{relative}");
+            fs::remove_file(alias).await.unwrap();
         }
         storage.verify_case_sensitive().unwrap();
         for relative in ["logs", "crashes/by-source"] {

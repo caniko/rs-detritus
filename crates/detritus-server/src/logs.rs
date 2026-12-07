@@ -1,5 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{self, Write},
     sync::Arc,
 };
 
@@ -16,8 +18,6 @@ use detritus_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    fs::{File, OpenOptions},
-    io::AsyncWriteExt,
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
@@ -225,15 +225,13 @@ fn validate_protocol_metadata(metadata: &tonic::metadata::MetadataMap) -> Result
 pub(crate) struct LogWriterPool {
     inner: Arc<Mutex<HashMap<SourceKey, WriterHandle>>>,
     storage: StoragePaths,
-    root_lock: Arc<std::fs::File>,
 }
 
 impl LogWriterPool {
-    pub(crate) fn new(storage: StoragePaths, root_lock: Arc<std::fs::File>) -> Self {
+    pub(crate) fn new(storage: StoragePaths) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             storage,
-            root_lock,
         }
     }
 
@@ -244,12 +242,7 @@ impl LogWriterPool {
         }
 
         let (sender, receiver) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
-        let join = tokio::spawn(writer_loop(
-            self.storage.clone(),
-            source.clone(),
-            receiver,
-            self.root_lock.clone(),
-        ));
+        let join = tokio::spawn(writer_loop(self.storage.clone(), source.clone(), receiver));
         writers.insert(
             source,
             WriterHandle {
@@ -297,7 +290,6 @@ async fn writer_loop(
     storage: StoragePaths,
     source: SourceKey,
     mut receiver: mpsc::Receiver<Value>,
-    _root_lock: Arc<std::fs::File>,
 ) {
     let mut current_date = None;
     let mut file = None;
@@ -305,7 +297,7 @@ async fn writer_loop(
     while let Some(line) = receiver.recv().await {
         let today = Utc::now().date_naive();
         if current_date != Some(today) {
-            if let Err(error) = flush_file(file.take()).await {
+            if let Err(error) = flush_file(&storage, file.take()).await {
                 tracing::error!(%error, ?source, "failed to flush log file before rotation");
             }
             match open_log_file(&storage, &source, today).await {
@@ -320,11 +312,15 @@ async fn writer_loop(
             }
         }
 
-        if let Some(opened) = file.as_mut() {
+        if let Some(opened) = &file {
             match serde_json::to_vec(&line) {
                 Ok(mut encoded) => {
                     encoded.push(b'\n');
-                    if let Err(error) = opened.write_all(&encoded).await {
+                    let opened = opened.clone();
+                    if let Err(error) = storage
+                        .run_blocking(move || (&*opened).write_all(&encoded))
+                        .await
+                    {
                         tracing::error!(%error, ?source, "failed to append log record");
                     }
                 }
@@ -333,7 +329,7 @@ async fn writer_loop(
         }
     }
 
-    if let Err(error) = flush_file(file).await {
+    if let Err(error) = flush_file(&storage, file).await {
         tracing::error!(%error, ?source, "failed to flush log file during shutdown");
     }
 }
@@ -342,22 +338,25 @@ async fn open_log_file(
     storage: &StoragePaths,
     source: &SourceKey,
     date: NaiveDate,
-) -> Result<File, StorageError> {
+) -> Result<Arc<File>, StorageError> {
     let path = storage.log_file(source, date);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    Ok(OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    Ok(storage
+        .run_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map(Arc::new)
+        })
         .await?)
 }
 
-async fn flush_file(file: Option<File>) -> std::io::Result<()> {
-    if let Some(mut opened) = file {
-        opened.flush().await?;
-        opened.sync_all().await?;
+async fn flush_file(storage: &StoragePaths, file: Option<Arc<File>>) -> io::Result<()> {
+    if let Some(opened) = file {
+        storage.run_blocking(move || opened.sync_all()).await?;
     }
     Ok(())
 }
