@@ -1,40 +1,39 @@
 # Operations Overview
 
-This page documents the server-side operational contract for `detritusd`.
-
 ## Token Configuration
 
-Start the server with:
+Start `detritusd` with a token file:
 
 ```sh
 detritusd --tokens-config /etc/detritus/tokens.toml
 ```
 
-The token file uses Argon2 PHC hashes. The literal bearer token is distributed out-of-band and is not stored in the config.
+Store Argon2 PHC hashes in the token file. Distribute bearer tokens out of
+band; never store the literal tokens in the config.
 
-Generate a new hash by supplying one line on stdin:
+Generate a hash from one line on stdin:
 
 ```sh
 detritusd hash-token < /run/secrets/receiver-token
 ```
 
-The command prints a randomly salted Argon2id PHC string and needs no server
-configuration. It strips the line ending while preserving spaces in the token,
-rejects empty input, and does not print the secret. Hashes created with older
-Argon2 versions continue to authenticate.
+The command needs no server config. It strips the line ending but keeps token
+spaces, rejects empty input, and prints a randomly salted Argon2id PHC string,
+not the secret. Hashes from older Argon2 versions still authenticate.
 
 ```toml
 [[token]]
-id = "regicide-prod"
+id = "my-app-prod"
 secret = "$argon2id$v=19$m=19456,t=2,p=1$..."
-project = "regicide"
-source_prefix = "regicide/"
+project = "my-app"
+source_prefix = "my-app/"
 
 [[token]]
-id = "rs-modde-prod"
+id = "my-app-purge"
 secret = "$argon2id$v=19$m=19456,t=2,p=1$..."
-project = "rs-modde"
-source_prefix = "rs-modde/"
+project = "my-app"
+source_prefix = "my-app/"
+can_purge = true
 
 [rate_limit]
 logs_per_minute = 1000
@@ -74,13 +73,13 @@ directory also works under a traverse-only parent.
 
 ## Request correlation and shutdown
 
-Every HTTP and gRPC response includes `x-request-id`. The server preserves a
-supplied ID or generates a UUID, and attaches it to the request's tracing span.
-Authorization headers are marked sensitive before request tracing.
+Every HTTP and gRPC response includes `x-request-id`: the supplied ID or a new
+UUID. The server attaches it to the request's tracing span and marks
+authorization headers sensitive before tracing the request.
 
-Ctrl-C and Unix SIGTERM both initiate graceful shutdown, stop the retention
-worker, and drain log writers before the process exits. `detritusd --version`
-prints the installed crate version.
+Ctrl-C and Unix SIGTERM trigger graceful shutdown: the server stops the
+retention worker and drains log writers before exiting.
+`detritusd --version` prints the installed crate version.
 
 ## Request Limits
 
@@ -91,7 +90,7 @@ logs:    1000 batches/minute, burst 200
 crashes:   30 dumps/minute, burst 5
 ```
 
-The server returns gRPC `ResourceExhausted` for logs and HTTP `429` for crashes when a bucket is empty.
+An empty bucket yields gRPC `ResourceExhausted` for logs or HTTP `429` for crashes.
 
 ## Retention
 
@@ -112,30 +111,31 @@ detritusd \
   --janitor-interval-secs 3600
 ```
 
-The janitor removes expired log files, expired crash source indexes, and then any content-addressed blobs no longer referenced by an index.
-If a surviving crash index is corrupt, the janitor logs an error with its path
-and still deletes expired logs and indexes. It skips blob deletion for that cycle
-because the corrupt index may still reference live blobs. Blob cleanup resumes
-after the index is repaired, removed, or expires. Corrupt crash indexes belonging
-to a purged source do not expire; repair the index and retry the purge so blob
-cleanup can resume.
-If an expired index is unlinked but syncing its directory fails, the janitor
-skips blob deletion until the index directories can be synced.
+The janitor deletes expired log files and expired crash source indexes, then
+content-addressed blobs no surviving index references. If a surviving crash
+index is corrupt, the janitor logs an error with its path and still removes
+expired logs and indexes. It skips blob deletion that cycle because the index
+may reference live blobs. Blob cleanup resumes once the index is repaired,
+removed, or expires. Corrupt crash indexes belonging to a purged source do not
+expire; repair the index and retry the purge so blob cleanup can resume. If an
+expired index is unlinked but syncing its directory fails, the janitor skips
+blob deletion until the index directories can be synced.
 
 ## Purging a source
 
-Set `can_purge = true` on a dedicated `[[token]]` entry to allow deletion. It defaults
-to `false`. The token's `project` and `source_prefix` still restrict which sources it
-can purge.
+Enable deletion with `can_purge = true` on a dedicated `[[token]]` entry
+(default: `false`). The token's `project` and `source_prefix` still limit its scope.
 
-Block `/v1/admin/*` at public ingress (including Caddy) and make the purge
-endpoint reachable only through a private operator path.
+Block `/v1/admin/*` at public ingress (including Caddy). Expose purge only
+through a private operator path.
 
-Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
-`Content-Type: application/json`, and a body such as:
+Send `POST /v1/admin/purge-source` with the bearer secret associated with a
+dedicated purge-enabled token ID scoped to that project (`Authorization: Bearer
+<secret>` for the `my-app-purge` entry above; generate distinct bearer secrets
+for ingestion and purge), `Content-Type: application/json`, and a body such as:
 
 ```json
-{ "project": "regicide", "install_id": "11111111-1111-1111-1111-111111111111" }
+{ "project": "my-app", "install_id": "11111111-1111-1111-1111-111111111111" }
 ```
 
 The server permanently fences the exact `(project, install_id)` before draining
@@ -150,39 +150,41 @@ hexadecimal SHA-256 of `<project>\0<source-id>`, where `\0` is one NUL byte.
 Removing the marker allows new writes; it does not restore deleted data.
 Preserve empty directories when backing up and restoring the data directory.
 
-The server checks crash references before deleting source files. A logs-only
-purge does not check other sources' indexes. Dumps and attachments referenced
-only by the target source are removed before its crash indexes. If deletion
-fails, the fence stays in place and retention keeps any remaining crash indexes
-for the retry. Retry the same request after fixing the storage error or
-repairing an unreadable index.
-Purging a UUID also removes logs and crash indexes filed under older spellings
-of that UUID in the same project.
+Before deleting files, the server closes the source's log writer and checks
+crash references. An unreadable or unparseable index needed for that check
+returns `500` without deleting the source's files; the fence stays in place and
+retention keeps any remaining crash indexes until the error is fixed and the
+purge is retried. Logs-only purges skip other sources' indexes. Dumps and
+attachments referenced only by the target source are removed before its crash
+indexes. Purging a UUID also removes logs and crash indexes filed under older
+spellings of that UUID in the same project.
 
 Purge does not sweep staging files left in `tmp/` by an abrupt crash.
 
-A successful response is `200 OK` with `logs_deleted`, `indexes_deleted`,
-`blobs_deleted`, and `bytes_freed`. Purging an unknown or already deleted
-source returns zero for every count and leaves the source fenced.
+Success returns `200 OK` with `logs_deleted`, `indexes_deleted`,
+`blobs_deleted`, and `bytes_freed`, all zero for unknown or already deleted
+sources, while leaving the source fenced.
 
-A missing or invalid bearer returns `401`. A token without purge capability
-returns `403` before the body is parsed. For a purge-enabled token, an invalid
+A missing or invalid bearer returns `401`. Without purge permission, the
+server returns `403` before parsing the body. With permission, an invalid
 body or path component returns `400`, an out-of-scope source `403`, and a storage
-failure `500`. Ingest rate limits do not apply.
+failure `500`. Ingest rate limits don't apply.
 
-Each call emits a structured `purge_source` event at `detritus::audit` with the token ID
-(not the bearer), project, source ID, deletion counts, and `ok` or `error`. Unavailable
-identifiers are left empty. `/metrics` exposes `detritus_purge_total{project,result}`
-using the authenticated token's project, or `unknown` for authentication failures.
+Each call emits a structured `purge_source` event at `detritus::audit`: token ID
+(not the bearer), project, source ID, deletion counts, and `ok` or `error`.
+Unavailable identifiers stay empty. `/metrics` exposes
+`detritus_purge_total{project,result}` with the authenticated token's project,
+or `unknown` for authentication failures.
 
 ## Health And Metrics
 
 `/healthz` is unauthenticated and returns `204 No Content`.
 
-`/metrics` is also unauthenticated and is intended for loopback scraping. It emits OpenMetrics-style text with counters and histograms for request status, ingest volume, dedup hits, writer queue depth, janitor activity, and validation failures.
+Scrape `/metrics` over loopback without authentication. Its OpenMetrics-style
+text lists counters, gauges, and histograms for request status, ingest volume,
+dedup hits, writer queue depth, janitor activity, and validation failures.
 
 ## Ingress Topologies
 
-For the self-hosted reverse-proxy path, see [Caddy Reverse Proxy](./caddy-reverse-proxy.md).
-
-For Cloudflare's hosted edge, body-size limits, and TLS tradeoffs, see [Cloudflare Ingress](./cloudflare-ingress.md).
+- [Caddy Reverse Proxy](./caddy-reverse-proxy.md): self-hosted ingress.
+- [Cloudflare Ingress](./cloudflare-ingress.md): hosted edge, body-size limits, and TLS tradeoffs.

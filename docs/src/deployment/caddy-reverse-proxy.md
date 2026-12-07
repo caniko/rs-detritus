@@ -1,6 +1,6 @@
 # Caddy Reverse Proxy
 
-This page documents the self-hosted ingress path for Detritus on canix hosts.
+Use Caddy for self-hosted Detritus ingress.
 
 ## Topology
 
@@ -18,11 +18,11 @@ Caddy :443
 detritusd 127.0.0.1:4317
 ```
 
-The same upstream listener carries both OTLP/gRPC logs and multipart crash uploads.
+One upstream listener handles OTLP/gRPC logs and multipart crash uploads.
 
 ## Receiver Bind
 
-The correct bind address behind Caddy is:
+Bind to loopback behind Caddy:
 
 ```sh
 detritusd --bind 127.0.0.1:4317 --tokens-config /etc/detritus/tokens.toml
@@ -30,63 +30,42 @@ detritusd --bind 127.0.0.1:4317 --tokens-config /etc/detritus/tokens.toml
 
 Do not bind `0.0.0.0:4317` just to make the proxy work.
 
-## canix Route Shape
+## Caddyfile Configuration
 
-The canix Caddy preset uses `canix.presets.services.caddy.mkReverseProxyRoute`. A Detritus host configuration looks like this:
+Configure Caddy to deny `/v1/admin/*` and `/metrics` (keeping `/healthz` public)
+before forwarding remaining requests over `h2c` to the loopback receiver:
 
-```nix
-{
-  config,
-  inputs,
-  lib,
-  ...
-}: let
-  hostname = "detritus.example.com";
-  bindAddr = "127.0.0.1";
-  bindPort = 4317;
-in {
-  imports = [
-    inputs.detritus.nixosModules.default
-  ];
+```caddyfile
+detritus.example.com {
+  @private path /v1/admin/* /metrics
+  handle @private {
+    respond 403
+  }
 
-  services.detritus = {
-    enable = true;
-    bind = "${bindAddr}:${toString bindPort}";
-    tokensConfig = config.age.secrets.detritus-tokens.path;
-  };
-
-  canix.presets.services.caddy.routes = [
-    (lib.recursiveUpdate
-      (config.canix.presets.services.caddy.mkReverseProxyRoute {
-        inherit hostname;
-        port = bindPort;
-        host = bindAddr;
-      })
-      {
-        handle = [
-          {
-            handler = "reverse_proxy";
-            transport = {
-              protocol = "http";
-              versions = ["h2c" "2"];
-            };
-            upstreams = [
-              { dial = "${bindAddr}:${toString bindPort}"; }
-            ];
-          }
-        ];
-      })
-  ];
+  handle {
+    reverse_proxy 127.0.0.1:4317 {
+      transport http {
+        versions h2c 2
+      }
+    }
+  }
 }
 ```
 
-The important part is the `h2c` upstream transport, which lets `tonic` keep serving gRPC over cleartext loopback.
+On NixOS, enable `services.detritus` on loopback and embed the same handler
+block inside `services.caddy.virtualHosts."detritus.example.com".extraConfig`
+(or your host's Caddy virtual host module).
+
+Block `/v1/admin/*` and `/metrics` on the public reverse proxy before forwarding
+traffic, scrape `/metrics` over loopback, and use private operator ingress for
+source purges as described in [Operations](operations.md#purging-a-source). Use
+`h2c` upstream so `tonic` can serve gRPC over cleartext loopback.
 
 ## Body Size And Timeouts
 
 The server accepts up to `100 * 1024 * 1024` bytes for each dump or attachment part and applies a request-wide `150 MiB` body limit.
 
-If you add a Caddy-side request-body limit, keep it aligned with the server request limit:
+If you set a Caddy body limit, match the server's request limit:
 
 ```text
 request_body {
@@ -96,15 +75,17 @@ request_body {
 
 ## Client Configuration
 
-Clients should point at the public HTTPS origin, not the loopback listener.
+Point clients at the public HTTPS origin, not the loopback listener.
 
-`detritus-client` calls `detritus::install_default_crypto_provider()` before it builds its HTTPS crash shipper. Applications that construct their own `reqwest` clients earlier in process startup need to call that function themselves before the first TLS handshake.
+`detritus-client` calls `detritus::install_default_crypto_provider()` before
+building its HTTPS crash shipper. If you build your own `reqwest` client
+earlier at startup, call `detritus::install_default_crypto_provider()` before
+constructing that client (with `rustls-no-provider`, building a `reqwest` client
+without a provider installed can panic).
 
 ## Health Check
 
-The receiver exposes `GET /healthz`, not `/health`.
-
-Through Caddy:
+The receiver exposes `GET /healthz`, not `/health`. Check it through Caddy:
 
 ```sh
 curl -i https://detritus.example.com/healthz

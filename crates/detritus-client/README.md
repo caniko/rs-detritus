@@ -4,17 +4,14 @@
 [![Documentation](https://docs.rs/detritus-client/badge.svg)](https://docs.rs/detritus-client)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/caniko/rs-detritus/blob/trunk/LICENSE)
 
-`detritus-client` is the Rust SDK for sending tracing events and panic artifacts to a Detritus
-receiver.
-It provides a `tracing-subscriber` layer for OTLP log export, a process-wide panic hook that
-spools crash artifacts without doing network I/O in the hook, and an offline shipper that uploads
-pending crash entries on a later launch.
-The public API is intentionally small so application code can install Detritus without depending
-on receiver internals.
+`detritus-client` sends tracing events and panic artifacts to a Detritus receiver.
+The Rust SDK pairs a `tracing-subscriber` layer for OTLP export with a
+process-wide panic hook and an offline shipper for uploads on a later launch.
+Its small API keeps applications independent of receiver internals.
 
 ## Quick start
 
-Install a zstd-compressed tracing layer on a Tokio runtime, using a Detritus 0.2 receiver:
+Use a Tokio runtime and a Detritus 0.2 receiver for zstd-compressed logs:
 
 ```rust,no_run
 use std::{path::PathBuf, time::Duration};
@@ -45,7 +42,7 @@ let subscriber = Registry::default().with(layer);
 tracing::subscriber::set_global_default(subscriber).unwrap();
 ```
 
-Install crash capture separately if you want panic artifacts:
+For panic artifacts, install crash capture separately:
 
 ```rust,no_run
 use detritus::{BuildInfo, PanicHookConfig, PanicKind, SourceId, install_panic_hook};
@@ -80,9 +77,7 @@ install_panic_hook(PanicHookConfig {
 
 ## Examples
 
-- [`install_layer`](examples/install_layer.rs) - install the tracing layer and emit example events.
-
-Run with:
+[`install_layer`](examples/install_layer.rs) installs the tracing layer and emits events:
 
 ```sh
 cargo run --example install_layer -p detritus-client
@@ -94,39 +89,37 @@ cargo run --example install_layer -p detritus-client
 | ---------- | ------- | ---------------------------------------------------------------------------------- |
 | `minidump` | yes     | Enables native minidump support on non-Android targets through `minidumper-child`. |
 
-Disabling default features keeps the tracing layer, panic tarball capture, and offline shipper.
-Native minidumps are not used on Android; use `PanicKind::PanicTarball` there.
+Without default features, the tracing layer, panic tarball capture, and offline
+shipper still work. Android does not use native minidumps; use `PanicKind::PanicTarball`.
 
 ## Offline spooling
 
-The tracing layer writes failed OTLP batches into the configured queue directory.
-The panic hook writes crash entries under `pending/` and never performs network I/O while handling
-a panic.
-Call `ship_pending_crashes` during process startup to upload crash entries and move successful
-uploads into `sent/`.
-Each spool directory uses a filesystem lock to avoid concurrent scans by two processes.
+The tracing layer queues failed OTLP batches in the configured directory.
+The panic hook writes crash entries to `pending/` and never performs network I/O
+while handling a panic. Call `ship_pending_crashes` at startup to upload them
+and move successes to `sent/`. A filesystem lock per spool directory prevents
+concurrent scans by two processes.
 
 ## Transport options
 
-The log exporter reuses its HTTP/2 connection across batches and offline replay.
-HTTPS endpoints use system trust roots. Use `LayerBuilder::tls_config` with
-`ClientTlsConfig`, `Certificate`, and `Identity` (re-exported by `detritus`) for
-a private CA or mutual TLS.
+The log exporter reuses its HTTP/2 connection for batches and offline replay.
+HTTPS uses system trust roots. For a private CA or mutual TLS, use
+`LayerBuilder::tls_config` with `ClientTlsConfig`, `Certificate`, and `Identity`
+(re-exported by `detritus`).
 
-Use `.compression(CompressionEncoding::Gzip)` or
-`.compression(CompressionEncoding::Zstd)` on the layer builder to compress log
-messages. Requests are uncompressed by default; upgraded receivers accept both
-algorithms and negotiate compressed responses.
+Log export requests are uncompressed by default. On the layer builder, opt in with
+`.compression(CompressionEncoding::Gzip)` or `.compression(CompressionEncoding::Zstd)`.
+Upgraded receivers accept both algorithms and negotiate compressed responses.
 
-`CrashShipper::new(token)` creates a reusable uploader with connect/read/total
-timeouts of 10/30/60 seconds. Its `ship_pending` and `ship_using_stored_config`
-methods share the connection pool across scans. `CrashShipper::with_client`
-accepts a Reqwest client configured with custom timeouts, TLS, or proxy settings.
+`CrashShipper::new(token)` sets connect/read/total timeouts of 10/30/60 seconds.
+`ship_pending` and `ship_using_stored_config` reuse its connection pool across
+scans. For custom timeouts, TLS, or proxy settings, pass a Reqwest client to
+`CrashShipper::with_client`.
 See [Offline Shipping](https://detritus.tartanoglu.com/docs/guides/offline-shipping.html)
 for examples.
 
-Native minidump reporters re-execute the application with its original arguments
-so command-line configuration is available in the reporter process too.
+Native minidump reporters re-execute the application with its original
+arguments, preserving command-line configuration.
 
 ## Compatibility
 

@@ -4,11 +4,9 @@
 [![Documentation](https://docs.rs/detritus-server/badge.svg)](https://docs.rs/detritus-server)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/caniko/rs-detritus/blob/trunk/LICENSE)
 
-`detritus-server` is the Detritus telemetry and crash ingestion receiver.
-The package installs the `detritusd` binary for operators and exposes a small library surface for
-embedding the receiver in tests, local tooling, or custom orchestration.
-The server accepts OTLP/gRPC log exports and HTTP/2 multipart crash uploads, writes append-only
-NDJSON logs, stores crash blobs by content hash, and maintains source indexes for crash metadata.
+`detritus-server` ships the `detritusd` receiver and a small library for
+embedding it in tests, local tools, or custom orchestration. It accepts
+OTLP/gRPC log exports and HTTP/2 multipart crash uploads.
 
 ## Quick start
 
@@ -44,14 +42,11 @@ serve_with_shutdown(listener, config, async {}).await?;
 # }
 ```
 
-Production deployments should load real token configuration with `load_security_config` rather
-than constructing a test token store.
+In production, use `load_security_config` instead of a test token store.
 
 ## Examples
 
-- [`embed_server`](examples/embed_server.rs) - bind an embedded receiver on a kernel-assigned local port and shut it down.
-
-Run with:
+[`embed_server`](examples/embed_server.rs) starts a receiver on a kernel-assigned local port and shuts it down:
 
 ```sh
 cargo run --example embed_server -p detritus-server
@@ -59,32 +54,30 @@ cargo run --example embed_server -p detritus-server
 
 ## Feature flags
 
-This crate currently has no optional Cargo features.
-The default package includes both the library and the `detritusd` binary.
-Compression, decompression, HTTP/2, Prometheus metrics, authentication, rate limiting, and retention
-janitor support are part of the 0.2.0 receiver.
+There are no optional Cargo features. The package includes the library and
+`detritusd`. The 0.2.0 receiver includes compression, decompression, HTTP/2,
+Prometheus metrics, authentication, rate limiting, and a retention janitor.
 
 ## Authentication
 
-Every ingestion request except `/healthz` and `/metrics` requires a bearer token.
-Token files are TOML documents loaded by `load_security_config`.
-Tokens store Argon2 encoded hashes, a project name, and a canonical source prefix.
-The server checks tokens in constant time where it compares source components.
+Ingestion requests require a bearer token except at `/healthz` and `/metrics`.
+`load_security_config` reads TOML entries with Argon2 encoded hashes, project
+names, and canonical source prefixes. Each token scopes writes to its matching
+project and canonical source prefix.
 
 ## Storage
 
-Logs are written as daily NDJSON files under the configured data directory.
-Crash dumps and attachments are content-addressed by SHA-256, so duplicate uploads can share blobs.
-Crash metadata is stored as source-indexed JSON that points at those blobs.
-See the storage layout documentation for the exact on-disk paths.
+The server writes append-only daily NDJSON files under the configured data
+directory. It stores dumps and attachments by SHA-256 hash so duplicate
+uploads can share blobs. Source-indexed JSON crash metadata points to those
+blobs. See the storage layout documentation for exact paths.
 
 ## Operations
 
-`detritusd` exposes `/healthz` for liveness and `/metrics` in OpenMetrics text format.
-The retention janitor deletes old logs, expired crash indexes, and unreferenced blobs according to
-`RetentionConfig`.
-See `docs/src/deployment/operations.md` in the workspace for deployment notes, token-file format, and runtime
-expectations.
+`detritusd` exposes `/healthz` for liveness and `/metrics` for OpenMetrics text.
+The janitor follows `RetentionConfig` when deleting old logs, expired crash
+indexes, and unreferenced blobs. See `docs/src/deployment/operations.md` for
+deployment, token-file format, and runtime behavior.
 
 ## Compatibility
 

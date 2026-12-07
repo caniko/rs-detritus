@@ -4,18 +4,16 @@
 [![Documentation](https://docs.rs/detritus-protocol/badge.svg)](https://docs.rs/detritus-protocol)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/caniko/rs-detritus/blob/trunk/LICENSE)
 
-`detritus-protocol` contains the shared wire types for Detritus telemetry and crash ingestion.
-It is the contract used by `detritus-client` when producing payloads and by `detritus-server`
-when validating and storing them.
-The crate covers source identity, crash metadata, crash envelopes, multipart crash helpers,
-and a curated OpenTelemetry Protocol logs facade.
-Version 0.2.0 intentionally covers OTLP logs only; traces and metrics are not part of this
-published surface yet.
+`detritus-protocol` defines the wire types `detritus-client` sends and
+`detritus-server` validates and stores: source identity, crash metadata, and
+crash envelopes. It also provides multipart crash helpers and a curated
+OpenTelemetry Protocol logs facade. Version 0.2.0 exposes OTLP logs, not traces
+or metrics.
 
 ## Quick start
 
-Use the protocol version when checking compatibility and construct crash metadata with the
-current schema version:
+Create crash metadata with the current schema version and check it against the
+protocol version:
 
 ```rust
 use chrono::Utc;
@@ -45,14 +43,12 @@ let metadata = CrashMetadata::new(
 assert_eq!(metadata.schema_version, PROTOCOL_VERSION);
 ```
 
-With the default `multipart` feature enabled, `CrashEnvelope` can also encode and decode
-multipart crash uploads through async readers and writers.
+The default `multipart` feature lets `CrashEnvelope` encode and decode
+multipart uploads through async readers and writers.
 
 ## Examples
 
-- [`crash_envelope`](examples/crash_envelope.rs) - construct a crash envelope and serialize it as a multipart upload.
-
-Run with:
+[`crash_envelope`](examples/crash_envelope.rs) builds a crash envelope and serializes it as a multipart upload:
 
 ```sh
 cargo run --example crash_envelope -p detritus-protocol
@@ -64,8 +60,8 @@ cargo run --example crash_envelope -p detritus-protocol
 | ----------- | ------- | --------------------------------------------------------------------------------------- |
 | `multipart` | yes     | Enables `CrashEnvelope` multipart read/write helpers and `multipart::DEFAULT_BOUNDARY`. |
 
-The base schema types and OTLP log facade are always available.
-Features are additive: disabling default features removes only optional multipart helpers.
+Features are additive. Disabling defaults removes only multipart helpers, not
+the base schema types or OTLP log facade.
 
 ## Compatibility
 
@@ -78,12 +74,14 @@ Features are additive: disabling default features removes only optional multipar
 
 ## Public surface
 
-The public 0.2.0 surface is the root constants, crash schema types, `SourceId`, the curated
-`otlp::{common, resource, logs}` facade, and feature-gated multipart helpers.
-Generated protobuf package modules are intentionally hidden behind the curated facade.
-The facade includes `otlp::common::EntityRef` for resource entity references and
-`otlp::logs::ExportLogsPartialSuccess` for constructing standard OTLP responses.
-Downstream code should prefer root re-exports such as `detritus_protocol::CrashEnvelope` and
+In 0.2.0, the public API consists of root constants, crash wire types
+(`detritus_protocol::crash`), validation descriptors and errors
+(`detritus_protocol::schema`), `source::SourceId` (also re-exported at the crate
+root), feature-gated multipart helpers, and `otlp::{common, resource, logs}`,
+which hides the generated protobuf modules.
+Use `otlp::common::EntityRef` for resource entity
+references and `otlp::logs::ExportLogsPartialSuccess` for standard OTLP responses.
+Prefer root re-exports such as `detritus_protocol::CrashEnvelope` and
 `detritus_protocol::SourceId`.
 
 ## Related crates
