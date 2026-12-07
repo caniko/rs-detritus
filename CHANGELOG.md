@@ -20,11 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `project` and `source_id` components must now be lowercase ASCII (uppercase or
-  non-ASCII values are rejected with HTTP `400` on crash upload and purge, and
-  gRPC `InvalidArgument` on log export). Non-canonical UUID `source_id`
-  spellings are rejected with HTTP `400` on `POST /v1/admin/purge-source` and
-  gRPC `InvalidArgument` on log export (crash uploads deserialize
+- `project` must now be lowercase ASCII (uppercase or non-ASCII `project` values
+  are rejected with HTTP `400` on crash upload and purge, and gRPC
+  `InvalidArgument` on log export). Raw `source_id` strings on
+  `POST /v1/admin/purge-source` (HTTP `400`) and log export (gRPC
+  `InvalidArgument`) must be lowercase ASCII and, when parseable as a UUID, use
+  canonical lowercase hyphenated spelling (crash uploads deserialize
   `source.install_id` as `uuid::Uuid` and normalize it to canonical lowercase
   hyphenated form before storage validation). Startup rejects existing uppercase
   or non-ASCII project and non-UUID source directories under `logs/` and
