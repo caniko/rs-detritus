@@ -1,9 +1,4 @@
-use std::{
-    collections::HashSet,
-    io,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{collections::HashSet, io, path::Path, time::Instant};
 
 use axum::{
     Extension, Json,
@@ -136,6 +131,9 @@ async fn delete_source(
     stats: &mut JanitorStats,
 ) -> Result<bool, JanitorError> {
     let storage = &state.storage;
+    let logs_root = storage.data_dir().join("logs");
+    storage.require_dir(&logs_root).await?;
+    storage.require_dir(&storage.indexes_dir()).await?;
     let canonical_indexes = storage.source_indexes_dir(source);
     let canonical_logs = storage.source_logs_dir(source);
     let index_dirs = storage.matching_source_dirs(&canonical_indexes).await?;
@@ -159,7 +157,7 @@ async fn delete_source(
         for index in files.iter().filter(|file| is_crash_index(file)) {
             candidates.extend(read_index_hashes(index).await?);
         }
-        indexes.push((files.len() as u64, tree_bytes(&files).await?, files));
+        indexes.push(files);
     }
     if !candidates.is_empty() {
         let survivors = collect_durable_index_files(storage, &index_dirs).await?;
@@ -172,6 +170,7 @@ async fn delete_source(
     // The writer may have created the canonical directory while draining.
     // Probe it after removing the discovered paths so a case-insensitive
     // alias is not counted twice.
+    storage.require_dir(&logs_root).await?;
     let missing_canonical = !log_dirs.contains(&canonical_logs);
     for (dir, check_exists) in log_dirs
         .iter()
@@ -182,11 +181,9 @@ async fn delete_source(
             continue;
         }
         let logs = storage.flat_files(dir).await?;
-        let bytes = tree_bytes(&logs).await?;
-        let count = logs.len() as u64;
-        storage.remove_source_dir(dir, logs).await?;
-        stats.logs_deleted += count;
-        stats.bytes_freed += bytes;
+        storage
+            .remove_source_dir(dir, logs, &mut stats.logs_deleted, &mut stats.bytes_freed)
+            .await?;
     }
     sync_source_parent(storage, &canonical_logs).await?;
 
@@ -220,21 +217,18 @@ async fn delete_source(
     for shard in shards {
         storage.sync_dir(&shard).await?;
     }
-    for (dir, (count, bytes, files)) in index_dirs.iter().zip(indexes) {
-        storage.remove_source_dir(dir, files).await?;
-        stats.indexes_deleted += count;
-        stats.bytes_freed += bytes;
+    for (dir, files) in index_dirs.iter().zip(indexes) {
+        storage
+            .remove_source_dir(
+                dir,
+                files,
+                &mut stats.indexes_deleted,
+                &mut stats.bytes_freed,
+            )
+            .await?;
     }
     sync_source_parent(storage, &canonical_indexes).await?;
     Ok(true)
-}
-
-async fn tree_bytes(files: &[PathBuf]) -> io::Result<u64> {
-    let mut bytes = 0;
-    for file in files {
-        bytes += fs::symlink_metadata(file).await?.len();
-    }
-    Ok(bytes)
 }
 
 async fn sync_source_parent(storage: &StoragePaths, path: &Path) -> io::Result<()> {

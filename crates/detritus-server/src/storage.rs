@@ -123,15 +123,29 @@ impl StoragePaths {
         &self,
         dir: &Path,
         files: Vec<PathBuf>,
+        count: &mut u64,
+        bytes: &mut u64,
     ) -> io::Result<()> {
         let dir = dir.to_owned();
-        self.run_blocking(move || {
-            for file in files {
-                std::fs::remove_file(file)?;
-            }
-            std::fs::remove_dir(dir)
-        })
-        .await
+        let (removed, freed, result) = self
+            .run_blocking(move || {
+                let mut removed = 0;
+                let mut freed = 0;
+                let result = (|| {
+                    for file in files {
+                        let len = std::fs::symlink_metadata(&file)?.len();
+                        std::fs::remove_file(file)?;
+                        removed += 1;
+                        freed += len;
+                    }
+                    std::fs::remove_dir(dir)
+                })();
+                Ok((removed, freed, result))
+            })
+            .await?;
+        *count += removed;
+        *bytes += freed;
+        result
     }
 
     pub(crate) async fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -139,19 +153,50 @@ impl StoragePaths {
         self.run_blocking(move || sync_directory(&path)).await
     }
 
-    pub(crate) async fn create_temp_dir_in(&self, parent: PathBuf) -> io::Result<LockedTempDir> {
-        let lock = self.root_lock.clone();
-        let dir = self
-            .run_blocking(move || {
-                std::fs::create_dir_all(&parent)?;
-                let dir = tempfile::tempdir_in(parent)?;
-                Ok(LockedTempDir {
-                    dir,
-                    _root_lock: lock,
-                })
+    pub(crate) async fn create_temp_dir(&self) -> io::Result<LockedTempDir> {
+        let storage = self.clone();
+        self.run_blocking(move || {
+            let parent = storage.tmp_dir();
+            storage.ensure_safe_dir(&parent, &parent)?;
+            Ok(LockedTempDir {
+                dir: tempfile::tempdir_in(parent)?,
+                _root_lock: storage.root_lock,
             })
-            .await?;
-        Ok(dir)
+        })
+        .await
+    }
+
+    // Validate the prepared prefix before creating any source components.
+    pub(crate) fn ensure_safe_dir(
+        &self,
+        prepared: &Path,
+        dir: &Path,
+    ) -> io::Result<std::fs::Metadata> {
+        let root = std::fs::metadata(&self.data_dir)?;
+        let mut path = self.data_dir.clone();
+        for component in prepared
+            .strip_prefix(&self.data_dir)
+            .map_err(io::Error::other)?
+        {
+            path.push(component);
+            check_storage_dir(&path, &root)?;
+        }
+        for component in dir.strip_prefix(prepared).map_err(io::Error::other)? {
+            path.push(component);
+            create_storage_dir(&path, &root)?;
+        }
+        Ok(root)
+    }
+
+    pub(crate) async fn require_dir(&self, path: &Path) -> io::Result<()> {
+        if self.contains_dir(path).await? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing storage directory: {}", path.display()),
+            ))
+        }
     }
 
     /// Returns the storage root directory.
@@ -383,12 +428,19 @@ impl StoragePaths {
         // Parents are created and checked before touching any child paths.
         for dir in STORAGE_DIRS {
             let path = self.data_dir.join(dir);
-            match std::fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+            if dir == "crashes/by-source"
+                && matches!(
+                    std::fs::symlink_metadata(&path),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                )
+                && blob_tree_contains_entries(&self.data_dir.join("crashes/by-hash"), &root)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing crashes/by-source with non-empty crashes/by-hash",
+                ));
             }
-            check_storage_dir(&path, &root)?;
+            create_storage_dir(&path, &root)?;
         }
         // Sync existing fence markers before fence_state can report them committed.
         for dir in STORAGE_DIRS.into_iter().rev() {
@@ -580,6 +632,47 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+fn blob_tree_contains_entries(path: &Path, root: &std::fs::Metadata) -> io::Result<bool> {
+    for shard in std::fs::read_dir(path)? {
+        let shard = shard?.path();
+        if !std::fs::symlink_metadata(&shard)?.is_dir() {
+            return Ok(true);
+        }
+        check_storage_dir(&shard, root)?;
+        if std::fs::read_dir(shard)?.next().transpose()?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn create_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    check_storage_dir(path, root)
+}
+
+pub(crate) fn check_storage_file(
+    metadata: &std::fs::Metadata,
+    root: &std::fs::Metadata,
+    path: &Path,
+) -> io::Result<()> {
+    if metadata.is_file() && same_device(metadata, root) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected a regular file on the data_dir filesystem: {}",
+                path.display()
+            ),
+        ))
+    }
+}
+
 fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() || !same_device(&metadata, root) {
@@ -613,16 +706,7 @@ fn flat_files<'a>(
     check_storage_dir(dir, root)?;
     Ok(std::fs::read_dir(dir)?.map(move |entry| {
         let path = entry?.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if !metadata.is_file() || !same_device(&metadata, root) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "expected a regular file on the data_dir filesystem: {}",
-                    path.display()
-                ),
-            ));
-        }
+        check_storage_file(&std::fs::symlink_metadata(&path)?, root, &path)?;
         Ok(path)
     }))
 }
@@ -887,6 +971,70 @@ mod tests {
             let error = storage.verify_storage_layout().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             fs::remove_file(path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_refuses_to_recreate_missing_index_root_over_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(dir.path().to_owned());
+        storage.prepare().await.unwrap();
+        let blob = storage.blob_path(&"ab".repeat(32));
+        fs::create_dir(blob.parent().unwrap()).await.unwrap();
+        fs::write(&blob, b"dump").await.unwrap();
+        let indexes = storage.indexes_dir();
+        fs::remove_dir(&indexes).await.unwrap();
+
+        let error = storage.prepare().await.unwrap_err();
+        assert!(matches!(
+            &error,
+            StorageError::Io(error)
+                if error.kind() == io::ErrorKind::InvalidData
+                && error.to_string().contains("missing crashes/by-source")
+        ));
+        assert!(!indexes.exists());
+        assert_eq!(fs::read(&blob).await.unwrap(), b"dump");
+
+        fs::remove_file(&blob).await.unwrap();
+        storage.prepare().await.unwrap();
+        assert!(
+            indexes.is_dir(),
+            "empty shards do not require index recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn source_removal_reports_unlinks_before_a_later_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(dir.path().to_owned());
+
+        for fail_during_unlink in [true, false] {
+            let file = dir.path().join("first");
+            let unlisted = dir.path().join("unlisted");
+            fs::write(&file, b"first").await.unwrap();
+            fs::write(&unlisted, b"unlisted").await.unwrap();
+            let mut files = vec![file.clone()];
+            if fail_during_unlink {
+                let directory = dir.path().join("not-a-file");
+                fs::create_dir(&directory).await.unwrap();
+                files.push(directory);
+            }
+            let (mut count, mut bytes) = (2, 10);
+            let error = storage
+                .remove_source_dir(dir.path(), files, &mut count, &mut bytes)
+                .await
+                .unwrap_err();
+            if fail_during_unlink {
+                assert!(matches!(
+                    error.kind(),
+                    io::ErrorKind::IsADirectory | io::ErrorKind::PermissionDenied
+                ));
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
+            }
+            assert_eq!((count, bytes), (3, 15));
+            assert!(!file.exists());
+            assert_eq!(fs::read(&unlisted).await.unwrap(), b"unlisted");
         }
     }
 

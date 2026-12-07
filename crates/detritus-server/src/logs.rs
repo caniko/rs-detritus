@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
@@ -28,7 +30,7 @@ use crate::{
     metrics::Metrics,
     rate_limit::RateLimiter,
     schemas::{SchemaError, SchemaKind, SchemaRegistry},
-    storage::{FenceState, SourceKey, StorageError, StoragePaths},
+    storage::{FenceState, SourceKey, StorageError, StoragePaths, check_storage_file},
 };
 
 const WRITER_CHANNEL_CAPACITY: usize = 10_000;
@@ -359,16 +361,24 @@ async fn open_log_file(
     date: NaiveDate,
 ) -> Result<Arc<File>, StorageError> {
     let path = storage.log_file(source, date);
+    let root = storage.data_dir().join("logs");
+    let paths = storage.clone();
     Ok(storage
         .run_blocking(move || {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map(Arc::new)
+            let parent = path
+                .parent()
+                .expect("log file includes its source directory");
+            let device = paths.ensure_safe_dir(&root, parent)?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            // Opening a FIFO must not block before we can check the file type.
+            #[cfg(unix)]
+            options.custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
+            let file = options.open(&path)?;
+            check_storage_file(&file.metadata()?, &device, &path)?;
+            Ok(Arc::new(file))
         })
         .await?)
 }

@@ -152,6 +152,10 @@ spooled logs/crashes can still replay: older binaries ignore `purged-sources/`
 markers and will re-ingest purged sources; stop affected producers and prevent
 replay before any rollback.
 
+Stop or reconfigure producers that use the fenced source. The server purge
+does not clear the SDK's local log spool: the SDK saves rejected OTLP exports
+locally and retries saved batches at startup.
+
 To clear a mistaken fence, stop the server, remove its empty
 `purged-sources/<sha256>/` directory, then restart. The digest is the lowercase
 hexadecimal SHA-256 of `<project>\0<source-id>`, where `\0` is one NUL byte.

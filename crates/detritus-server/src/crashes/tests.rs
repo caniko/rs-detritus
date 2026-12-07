@@ -82,6 +82,41 @@ fn headers() -> HeaderMap {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn upload_rejects_replaced_staging_and_index_directories() {
+    let source = SourceKey::new("tests".into(), Uuid::nil().to_string()).unwrap();
+    for level in 0..=2 {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (state, token, metadata) = setup(dir.path()).await;
+        let index_dir = state.storage.source_indexes_dir(&source);
+        let path = match level {
+            0 => state.storage.tmp_dir(),
+            1 => index_dir.parent().unwrap().to_owned(),
+            _ => index_dir,
+        };
+        fs::create_dir_all(&path).await.unwrap();
+        fs::remove_dir(&path).await.unwrap();
+        fs::symlink(outside.path(), &path).await.unwrap();
+
+        let result = crashes_inner(
+            &state,
+            &token,
+            headers(),
+            body(&[(Some("metadata"), &metadata), (Some("dump"), b"dump")]),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn upload_rejects_directory_or_dangling_symlink_at_blob_path() {
     let dir = tempfile::tempdir().unwrap();
     let (state, token, metadata) = setup(dir.path()).await;

@@ -124,7 +124,6 @@ async fn sweep_once(
     stats: &mut JanitorStats,
     sync: &impl DirectorySync,
 ) -> Result<(), JanitorError> {
-    prune_logs(storage, config.logs_ttl_days, stats).await?;
     // Snapshot candidates before scanning indexes, never the other way around.
     let snapshot = walk_files(
         storage,
@@ -134,6 +133,8 @@ async fn sweep_once(
         None::<&SyncIndexDirectory>,
     )
     .await?;
+    storage.require_dir(&storage.indexes_dir()).await?;
+    prune_logs(storage, config.logs_ttl_days, stats).await?;
     let referenced =
         collect_index_references(storage, config.crashes_ttl_days, stats, sync).await?;
     sweep_blobs(storage, &snapshot, &referenced, stats).await
@@ -323,9 +324,7 @@ async fn walk_files(
     exclude: &[PathBuf],
     sync: Option<&impl DirectorySync>,
 ) -> io::Result<Vec<PathBuf>> {
-    if !storage.contains_dir(root).await? {
-        return Ok(Vec::new());
-    }
+    storage.require_dir(root).await?;
     let mut dirs = vec![(root.to_path_buf(), levels)];
     let mut files = Vec::new();
     while let Some((dir, levels)) = dirs.pop() {

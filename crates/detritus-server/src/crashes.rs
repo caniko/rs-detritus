@@ -147,8 +147,7 @@ async fn crashes_inner(
 
     // Read the request into private staging before taking the maintenance lock
     // so slow uploads cannot block purges or retention sweeps.
-    let tmp = state.storage.tmp_dir();
-    let staging = state.storage.create_temp_dir_in(tmp).await?;
+    let staging = state.storage.create_temp_dir().await?;
     let mut dump = None;
     let mut attachments = Vec::new();
 
@@ -388,13 +387,14 @@ async fn write_index(
     };
     let encoded = serde_json::to_vec_pretty(&index)?;
     let indexes_root = storage.indexes_dir();
+    let paths = storage.clone();
     storage
         .run_blocking(move || {
             let staging = staging;
             let parent = path
                 .parent()
                 .ok_or_else(|| io::Error::other("crash index path missing parent"))?;
-            std::fs::create_dir_all(parent)?;
+            paths.ensure_safe_dir(&indexes_root, parent)?;
             let tmp = staging.path().join("index.json");
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&encoded)?;

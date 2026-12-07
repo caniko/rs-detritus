@@ -31,6 +31,47 @@ fn resource_logs() -> ResourceLogs {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn log_open_rejects_replaced_directories_and_daily_file() {
+    let source = SourceKey::new("tests".into(), "install".into()).unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    for replaced in [
+        "logs",
+        "logs/tests",
+        "logs/tests/install",
+        "logs/tests/install/2026-12-08.ndjson",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(dir.path().to_owned());
+        storage.prepare().await.unwrap();
+        let path = dir.path().join(replaced);
+        let target = if path == storage.log_file(&source, date) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let target = outside.path().join("log");
+            std::fs::write(&path, b"old log").unwrap();
+            std::fs::rename(&path, &target).unwrap();
+            target
+        } else {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::remove_dir(&path).unwrap();
+            outside.path().to_owned()
+        };
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(
+            open_log_file(&storage, &source, date).await.is_err(),
+            "opened log through symlink: {replaced}"
+        );
+        if target.is_file() {
+            assert_eq!(std::fs::read(&target).unwrap(), b"old log");
+        } else {
+            assert!(std::fs::read_dir(target).unwrap().next().is_none());
+        }
+    }
+}
+
 #[test]
 fn otlp_values_preserve_json_types_nested_arrays_and_hex_bytes() {
     let values = [
@@ -150,6 +191,7 @@ fn invalid_protocol_metadata_and_grpc_statuses_have_stable_error_codes() {
 async fn writer_shutdown_drains_all_records_and_reuses_source_channel() {
     let dir = tempfile::tempdir().unwrap();
     let storage = StoragePaths::new(dir.path().to_owned());
+    storage.prepare().await.unwrap();
     let lock = Arc::new(storage.lock_exclusive().unwrap());
     let pool = LogWriterPool::new(storage.clone().with_root_lock(lock));
     let source = SourceKey::new("tests".into(), "install".into()).unwrap();

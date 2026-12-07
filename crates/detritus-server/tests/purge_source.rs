@@ -97,6 +97,32 @@ async fn purge_requires_bearer_capability_and_source_scope() {
 }
 
 #[tokio::test]
+async fn purge_requires_storage_roots_but_not_project_or_source_directories() {
+    let server = TestServer::start(true, "detritus/").await;
+    for relative in ["logs", "crashes/by-source"] {
+        let root = server.root.path().join(relative);
+        fs::remove_dir(&root).await.unwrap();
+        assert_eq!(
+            server.purge(PROJECT, A, Some(BEARER)).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "purge accepted missing {relative}"
+        );
+        fs::create_dir(root).await.unwrap();
+    }
+
+    let zeros =
+        json!({"logs_deleted": 0, "indexes_deleted": 0, "blobs_deleted": 0, "bytes_freed": 0});
+    assert_eq!(server.purge_ok(A).await, zeros);
+    for relative in ["logs", "crashes/by-source"] {
+        fs::create_dir(server.root.path().join(relative).join(PROJECT))
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.purge_ok(B).await, zeros);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn purge_counts_only_target_files_and_preserves_shared_blobs() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
@@ -627,6 +653,12 @@ async fn purge_removes_a_crash_uploaded_over_http_with_an_attachment() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
     fs::remove_dir(root.join("tmp")).await.unwrap();
+    assert_eq!(
+        server.crash(source).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(!root.join("tmp").exists());
+    fs::create_dir(root.join("tmp")).await.unwrap();
     let response = server.crash(source).await;
     assert_eq!(
         response.status(),
