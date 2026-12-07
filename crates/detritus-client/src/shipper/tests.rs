@@ -297,3 +297,16 @@ async fn invalid_pending_metadata_aborts_shipping_without_moving_entry() {
         Err(ShipError::Io(_))
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn ensure_discarded_dir_rejects_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let discarded = root.path().join("discarded");
+    std::os::unix::fs::symlink(outside.path(), &discarded).unwrap();
+    assert!(ensure_discarded_dir(&discarded).is_err());
+    // cleanup_discarded must remain non-fatal even when discarded/ is a symlink.
+    cleanup_discarded(&discarded);
+    assert!(outside.path().exists());
+}

@@ -180,7 +180,10 @@ impl StoragePaths {
 
         let name = format!(".case-probe-{token}-a");
         let alias = format!(".case-probe-{token}-A");
-        let probe = |dir: &Path| verify_case_sensitive_in(dir, &name, &alias);
+        let probe = |dir: &Path| {
+            remove_stale_case_probes(dir)?;
+            verify_case_sensitive_in(dir, &name, &alias)
+        };
         probe(&self.data_dir)?;
         probe(&self.tmp_dir())?;
         probe(&self.purged_sources_dir())?;
@@ -515,6 +518,23 @@ fn ensure_ascii_dir_name(name: &std::ffi::OsStr, kind: &str) -> io::Result<()> {
     }
 }
 
+fn is_stale_case_probe_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|value| value.strip_prefix(".case-probe-"))
+        .and_then(|value| value.strip_suffix("-a"))
+        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn remove_stale_case_probes(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if is_stale_case_probe_name(&entry.file_name()) && entry.file_type()?.is_file() {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 struct ProbeGuard<'a> {
     path: Option<&'a Path>,
 }
@@ -753,6 +773,31 @@ mod tests {
         let error = storage
             .verify_case_sensitive()
             .expect_err("non-ASCII source dir must fail startup");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir(&legacy_source).unwrap();
+
+        // Stale regular probe files from a killed startup are cleaned up,
+        // while arbitrary regular files under logs/ or a project still fail.
+        let root_probe = root
+            .path()
+            .join("logs")
+            .join(".case-probe-0123456789abcdef0123456789abcdef-a");
+        let project_probe = root
+            .path()
+            .join("logs")
+            .join("detritus")
+            .join(".case-probe-fedcba9876543210fedcba9876543210-a");
+        std::fs::write(&root_probe, b"").unwrap();
+        std::fs::write(&project_probe, b"").unwrap();
+        storage.verify_case_sensitive().unwrap();
+        assert!(!root_probe.exists());
+        assert!(!project_probe.exists());
+
+        let rogue = root.path().join("logs").join("detritus").join("rogue-file");
+        std::fs::write(&rogue, b"not a directory").unwrap();
+        let error = storage
+            .verify_case_sensitive()
+            .expect_err("non-probe regular file must still fail startup");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 

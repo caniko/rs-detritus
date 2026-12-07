@@ -407,6 +407,29 @@ fn cleanup_discarded(discarded: &Path) {
     }
 }
 
+fn ensure_discarded_dir(discarded: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(discarded) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "discarded spool path must be a real directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::create_dir(discarded) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(discarded)?.is_dir() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(
+                        "discarded spool path must be a real directory",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 enum UploadOutcome {
     Accepted,
     Gone,
@@ -431,7 +454,7 @@ async fn ship_one(
         PostOutcome::Gone(mut response) => {
             // Quarantine out of pending/ before any further await so scan
             // cancellation cannot leave an already-rejected crash blocking the spool.
-            fs::create_dir_all(discarded)?;
+            ensure_discarded_dir(discarded)?;
             let destination = discarded.join(uuid::Uuid::new_v4().to_string());
             fs::rename(entry, &destination)?;
             if let Err(error) = fs::remove_dir_all(&destination) {
