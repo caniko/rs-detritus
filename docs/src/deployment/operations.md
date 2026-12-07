@@ -134,8 +134,8 @@ or `unknown` for authentication failures.
 `/healthz` is unauthenticated and returns `204 No Content`.
 
 Scrape `/metrics` over loopback without authentication. Its OpenMetrics-style
-text lists counters and histograms for request status, ingest volume, dedup
-hits, writer queue depth, janitor activity, and validation failures.
+text lists counters, gauges, and histograms for request status, ingest volume,
+dedup hits, writer queue depth, janitor activity, and validation failures.
 
 ## Ingress Topologies
 

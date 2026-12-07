@@ -25,7 +25,8 @@ kind = "log_attributes"
 path = "schemas/log.schema.json"
 ```
 
-Schema paths are relative to the token file's directory, not the working directory.
+Relative schema paths resolve against the token file's directory (not the
+working directory); absolute paths are used unchanged.
 
 ## Validation Behavior
 
@@ -57,9 +58,10 @@ path = "schemas/common.json"
 ```
 
 A schema can reference `{"$ref": "urn:detritus:common#/$defs/build"}`.
-Like tenant schema paths, resource paths are relative to the token file's
-directory. Resource URIs must be unique. The server prepares all resources at
-startup; no network or implicit filesystem retrieval is enabled.
+Like tenant schema paths, relative resource paths resolve against the token
+file's directory and absolute paths are used unchanged. Resource URIs must be
+unique. The server prepares all resources at startup; no network or implicit
+filesystem retrieval is enabled.
 
 Omit `validate_formats` to use the schema draft's default. Set it to `true` to
 enforce formats such as `email`, `uuid`, and `date-time`, including in Draft
