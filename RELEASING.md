@@ -126,12 +126,15 @@ status before calling the docs release complete.
 
 ## Recovery
 
-- After fixing a workflow or transient failure, rerun failed jobs on the
-  original signed-tag `publish-workspace.yaml` run (`publish-workspace.yaml`
-  triggers on tag pushes only and cannot be manually dispatched). The publisher
-  accepts already-published versions only if archive checksums match the
-  intended release. The trusted publisher follows the build, so rerun
-  `publish-workspace.yaml`; rerun `release.yml` for its own failures.
+- After a transient failure, rerun failed jobs on the original signed-tag
+  `publish-workspace.yaml` run (`publish-workspace.yaml` triggers on tag pushes
+  only and cannot be manually dispatched). If the trusted publisher fails after
+  the tag build succeeds—leaving no failed jobs on the original tag run—use
+  **Re-run all jobs** on that original `publish-workspace.yaml` run. Note that
+  rerunning executes the original tagged revision, not a later workflow fix on
+  `trunk`. The publisher accepts already-published versions only if archive
+  checksums match the intended release. Rerun `release.yml` for its own
+  failures.
 - Never move a published tag. If a release ships broken code, prepare a new
   version. Consider consumers before yanking a broken version.
 - If the token expires or is revoked, rotate `CRATES_IO_API_TOKEN` in the

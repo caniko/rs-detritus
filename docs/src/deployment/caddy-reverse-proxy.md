@@ -1,6 +1,6 @@
 # Caddy Reverse Proxy
 
-Use Caddy for self-hosted Detritus ingress on canix hosts.
+Use Caddy for self-hosted Detritus ingress.
 
 ## Topology
 
@@ -30,69 +30,30 @@ detritusd --bind 127.0.0.1:4317 --tokens-config /etc/detritus/tokens.toml
 
 Do not bind `0.0.0.0:4317` just to make the proxy work.
 
-## canix Route Shape
+## Caddyfile Configuration
 
-Use `canix.presets.services.caddy.mkReverseProxyRoute` from the canix Caddy preset:
+Configure Caddy to deny `/v1/admin/*` before forwarding remaining requests over
+`h2c` to the loopback receiver:
 
-```nix
-{
-  config,
-  inputs,
-  lib,
-  ...
-}: let
-  hostname = "detritus.example.com";
-  bindAddr = "127.0.0.1";
-  bindPort = 4317;
-in {
-  imports = [
-    inputs.detritus.nixosModules.default
-  ];
+```caddyfile
+detritus.example.com {
+  handle /v1/admin/* {
+    respond 403
+  }
 
-  services.detritus = {
-    enable = true;
-    bind = "${bindAddr}:${toString bindPort}";
-    tokensConfig = config.age.secrets.detritus-tokens.path;
-  };
-
-  canix.presets.services.caddy.routes = [
-    {
-      match = [
-        {
-          host = [ hostname ];
-          path = [ "/v1/admin/*" ];
-        }
-      ];
-      handle = [
-        {
-          handler = "static_response";
-          status_code = "403";
-        }
-      ];
+  handle {
+    reverse_proxy 127.0.0.1:4317 {
+      transport http {
+        versions h2c 2
+      }
     }
-    (lib.recursiveUpdate
-      (config.canix.presets.services.caddy.mkReverseProxyRoute {
-        inherit hostname;
-        port = bindPort;
-        host = bindAddr;
-      })
-      {
-        handle = [
-          {
-            handler = "reverse_proxy";
-            transport = {
-              protocol = "http";
-              versions = [ "h2c" "2" ];
-            };
-            upstreams = [
-              { dial = "${bindAddr}:${toString bindPort}"; }
-            ];
-          }
-        ];
-      })
-  ];
+  }
 }
 ```
+
+On NixOS, enable `services.detritus` on loopback and embed the same handler
+block inside `services.caddy.virtualHosts."detritus.example.com".extraConfig`
+(or your host's Caddy virtual host module).
 
 Block `/v1/admin/*` on the public reverse proxy before forwarding traffic, and
 use private operator ingress for source purges as described in
