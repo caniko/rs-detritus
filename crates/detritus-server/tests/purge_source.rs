@@ -699,6 +699,47 @@ async fn purge_removes_a_crash_uploaded_over_http_with_an_attachment() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn purge_fails_closed_when_blob_root_is_missing_and_retries_after_restore() {
+    let source = CRASH_SOURCE;
+    let server = TestServer::start(true, "detritus/").await;
+    let root = server.root.path();
+    assert_eq!(server.crash(source).await.status(), StatusCode::CREATED);
+    let indexes = root.join(format!("crashes/by-source/{PROJECT}/{source}"));
+    let blobs = [b"dump".as_slice(), b"attachment"].map(|bytes| {
+        let hash = hex::encode(Sha256::digest(bytes));
+        let path = root.join(format!("crashes/by-hash/{}/{hash}.bin", &hash[..2]));
+        assert!(path.exists());
+        path
+    });
+    let blob_root = root.join("crashes/by-hash");
+    let hidden = root.join("crashes/by-hash.hidden");
+    fs::rename(&blob_root, &hidden).await.unwrap();
+
+    assert_eq!(
+        server.purge(PROJECT, source, Some(BEARER)).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(indexes.exists());
+    assert!(
+        fs::read_dir(&indexes)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    fs::rename(&hidden, &blob_root).await.unwrap();
+    let stats = server.purge_ok(source).await;
+    assert_eq!(stats["indexes_deleted"], 1);
+    assert_eq!(stats["blobs_deleted"], 2);
+    assert!(!indexes.exists());
+    assert!(blobs.iter().all(|path| !path.exists()));
+    server.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn purge_refuses_a_symlinked_project_directory() {

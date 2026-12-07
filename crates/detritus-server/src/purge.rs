@@ -134,6 +134,9 @@ async fn delete_source(
     let logs_root = storage.data_dir().join("logs");
     storage.require_dir(&logs_root).await?;
     storage.require_dir(&storage.indexes_dir()).await?;
+    storage
+        .require_dir(&storage.data_dir().join("crashes/by-hash"))
+        .await?;
     let canonical_indexes = storage.source_indexes_dir(source);
     let canonical_logs = storage.source_logs_dir(source);
     let index_dirs = storage.matching_source_dirs(&canonical_indexes).await?;
