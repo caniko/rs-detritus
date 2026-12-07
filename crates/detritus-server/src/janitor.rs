@@ -11,7 +11,7 @@ use tokio::{fs, sync::Mutex, task::JoinHandle};
 
 use crate::{
     metrics::{JanitorMetricStats, Metrics},
-    storage::StoragePaths,
+    storage::{StoragePaths, sync_directory},
 };
 
 /// Retention policy for logs, crash indexes, and unreferenced crash blobs.
@@ -93,11 +93,20 @@ async fn run_cycle(
     config: RetentionConfig,
     stats: &mut JanitorStats,
 ) -> Result<(), JanitorError> {
+    sweep_once(storage, config, stats, &SyncIndexDirectory).await
+}
+
+async fn sweep_once(
+    storage: &StoragePaths,
+    config: RetentionConfig,
+    stats: &mut JanitorStats,
+    sync: &impl DirectorySync,
+) -> Result<(), JanitorError> {
     prune_logs(storage, config.logs_ttl_days, stats).await?;
     // Snapshot candidates before scanning indexes, never the other way around.
-    let snapshot =
-        collect_files(storage, &storage.data_dir().join("crashes/by-hash"), None).await?;
-    let referenced = collect_index_references(storage, config.crashes_ttl_days, stats).await?;
+    let snapshot = collect_files(storage, &storage.data_dir().join("crashes/by-hash")).await?;
+    let referenced =
+        collect_index_references(storage, config.crashes_ttl_days, stats, sync).await?;
     sweep_blobs(&snapshot, &referenced, stats).await
 }
 
@@ -107,7 +116,7 @@ async fn prune_logs(
     stats: &mut JanitorStats,
 ) -> Result<(), JanitorError> {
     let root = storage.data_dir().join("logs");
-    let files = collect_files(storage, &root, None).await?;
+    let files = collect_files(storage, &root).await?;
     for file in files {
         if file.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
             continue;
@@ -126,9 +135,13 @@ async fn collect_index_references(
     storage: &StoragePaths,
     ttl_days: u64,
     stats: &mut JanitorStats,
+    sync: &impl DirectorySync,
 ) -> Result<HashSet<String>, JanitorError> {
     let root = storage.indexes_dir();
-    let files = collect_files(storage, &root, None).await?;
+    // A previous cycle (or process) may have unlinked an index without
+    // successfully syncing its directory. Make those absences durable too.
+    let files = walk_files(storage, &root, None, Some(sync)).await?;
+    let mut unlinked_parents = HashSet::new();
     let mut referenced = HashSet::new();
     let mut corrupt = None;
     for file in files.into_iter().filter(|file| is_crash_index(file)) {
@@ -136,7 +149,7 @@ async fn collect_index_references(
             // A failed purge still needs its index hashes on retry.
             let mut parts = file
                 .strip_prefix(&root)
-                .expect("index is below root")
+                .map_err(|_| io::Error::other("index path escaped indexes root"))?
                 .iter();
             let project = parts.next().and_then(std::ffi::OsStr::to_str);
             let source = parts.next().and_then(std::ffi::OsStr::to_str);
@@ -149,6 +162,9 @@ async fn collect_index_references(
             if !fenced {
                 let len = file_len(&file).await;
                 fs::remove_file(&file).await?;
+                let mut parent = file;
+                parent.pop();
+                unlinked_parents.insert(parent);
                 stats.indexes_deleted += 1;
                 stats.bytes_freed += len;
                 continue;
@@ -162,6 +178,9 @@ async fn collect_index_references(
             }
             Err(error) => return Err(error),
         }
+    }
+    for dir in unlinked_parents {
+        sync.sync(&dir).await?;
     }
     corrupt.map_or(Ok(referenced), Err)
 }
@@ -230,10 +249,42 @@ async fn sweep_blobs(
     Ok(())
 }
 
-pub(crate) async fn collect_files(
+pub(crate) async fn collect_files(storage: &StoragePaths, root: &Path) -> io::Result<Vec<PathBuf>> {
+    walk_files(storage, root, None, None::<&SyncIndexDirectory>).await
+}
+
+pub(crate) async fn collect_durable_index_files(
+    storage: &StoragePaths,
+    exclude: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    // Purge must not reclaim a blob while a janitor unlink in another
+    // source's directory could still roll back after a crash.
+    walk_files(
+        storage,
+        &storage.indexes_dir(),
+        Some(exclude),
+        Some(&SyncIndexDirectory),
+    )
+    .await
+}
+
+trait DirectorySync: Sync {
+    fn sync(&self, dir: &Path) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+struct SyncIndexDirectory;
+
+impl DirectorySync for SyncIndexDirectory {
+    async fn sync(&self, dir: &Path) -> io::Result<()> {
+        sync_directory(dir).await
+    }
+}
+
+async fn walk_files(
     storage: &StoragePaths,
     root: &Path,
     exclude: Option<&Path>,
+    sync: Option<&impl DirectorySync>,
 ) -> io::Result<Vec<PathBuf>> {
     if !storage.contains_dir(root).await? {
         return Ok(Vec::new());
@@ -241,6 +292,9 @@ pub(crate) async fn collect_files(
     let mut dirs = vec![root.to_path_buf()];
     let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
+        if let Some(sync) = sync {
+            sync.sync(&dir).await?;
+        }
         let mut entries = fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
@@ -317,4 +371,71 @@ pub enum JanitorError {
         /// Why the index could not be used.
         reason: String,
     },
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct FailAfterUnlink<'a> {
+        parent: &'a Path,
+        index: &'a Path,
+    }
+
+    impl DirectorySync for FailAfterUnlink<'_> {
+        async fn sync(&self, dir: &Path) -> io::Result<()> {
+            if dir == self.parent && !fs::try_exists(self.index).await? {
+                return Err(io::Error::other("index directory sync failed"));
+            }
+            sync_directory(dir).await
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn expired_index_sync_failure_blocks_blob_sweep_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+        let parent = storage.indexes_dir().join("detritus/install");
+        let index = parent.join("crash.json");
+        let hash = "ab".repeat(32);
+        let blob = storage.blob_path(&hash);
+        fs::create_dir_all(&parent).await.unwrap();
+        fs::create_dir_all(blob.parent().unwrap()).await.unwrap();
+        fs::write(
+            &index,
+            serde_json::json!({"dump": {"sha256": hash}}).to_string(),
+        )
+        .await
+        .unwrap();
+        fs::write(&blob, b"dump").await.unwrap();
+        let config = RetentionConfig {
+            crashes_ttl_days: 0,
+            ..RetentionConfig::default()
+        };
+        let fail_after_unlink = FailAfterUnlink {
+            parent: &parent,
+            index: &index,
+        };
+
+        for _ in 0..2 {
+            let result = sweep_once(
+                &storage,
+                config,
+                &mut JanitorStats::default(),
+                &fail_after_unlink,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(JanitorError::Io(error)) if error.to_string() == "index directory sync failed")
+            );
+            assert!(!fs::try_exists(&index).await.unwrap());
+            assert_eq!(fs::read(&blob).await.unwrap(), b"dump");
+        }
+
+        let stats = run_janitor_cycle(&storage, config).await.unwrap();
+        assert_eq!(stats.blobs_deleted, 1);
+        assert!(!fs::try_exists(&blob).await.unwrap());
+    }
 }

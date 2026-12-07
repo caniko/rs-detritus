@@ -41,7 +41,7 @@ pub enum ServerError {
     /// Binding the listener, inspecting its address, or the running server failed.
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Preparing the on-disk storage layout failed.
+    /// Preparing or locking the on-disk storage layout failed.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// Registering the Prometheus metrics collectors failed.
@@ -95,8 +95,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
 ///
 /// # Errors
 ///
-/// Returns an error if storage preparation, metrics initialization, listener
-/// inspection, or the HTTP/gRPC server fails.
+/// Returns an error if storage preparation or locking, metrics initialization,
+/// listener inspection, or the HTTP/gRPC server fails.
 ///
 /// # Examples
 ///
@@ -131,6 +131,11 @@ pub async fn serve_with_shutdown(
 ) -> Result<(), ServerError> {
     let storage = StoragePaths::new(config.data_dir);
     storage.prepare().await?;
+    let _root_lock = storage.lock_exclusive().map_err(StorageError::from)?;
+    storage
+        .verify_case_sensitive()
+        .await
+        .map_err(StorageError::from)?;
     let metrics = Metrics::new()?;
     let rate_limiter = RateLimiter::new(config.rate_limit);
     let writers = LogWriterPool::new(storage.clone());

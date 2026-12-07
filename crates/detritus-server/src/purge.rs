@@ -17,7 +17,10 @@ use tracing::Instrument;
 
 use crate::{
     auth::{TokenContext, endpoint_label, error_response},
-    janitor::{JanitorError, JanitorStats, collect_files, is_crash_index, read_index_hashes},
+    janitor::{
+        JanitorError, JanitorStats, collect_durable_index_files, collect_files, is_crash_index,
+        read_index_hashes,
+    },
     metrics::Metrics,
     server::AppState,
     storage::{SourceKey, StoragePaths, sync_directory},
@@ -134,13 +137,13 @@ async fn delete_source(
     state.writers.close_source(source).await;
     state.metrics.remove_writer_queue_depth(&source.canonical());
     let indexes_dir = storage.source_indexes_dir(source);
-    let indexes = collect_files(storage, &indexes_dir, None).await?;
+    let indexes = collect_files(storage, &indexes_dir).await?;
     let mut candidates = HashSet::new();
     for index in indexes.iter().filter(|file| is_crash_index(file)) {
         candidates.extend(read_index_hashes(index).await?);
     }
     if !candidates.is_empty() {
-        let survivors = collect_files(storage, &storage.indexes_dir(), Some(&indexes_dir)).await?;
+        let survivors = collect_durable_index_files(storage, &indexes_dir).await?;
         for index in survivors.iter().filter(|file| is_crash_index(file)) {
             for hash in read_index_hashes(index).await? {
                 candidates.remove(&hash);
@@ -148,7 +151,7 @@ async fn delete_source(
         }
     }
     let logs_dir = storage.source_logs_dir(source);
-    let logs = collect_files(storage, &logs_dir, None).await?;
+    let logs = collect_files(storage, &logs_dir).await?;
     let log_bytes = tree_bytes(&logs).await?;
     let index_bytes = tree_bytes(&indexes).await?;
 

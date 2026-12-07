@@ -331,12 +331,53 @@ async fn assert_ingest_fenced(server: &TestServer) {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn storage_root_is_exclusive_until_graceful_shutdown() {
+    let server = TestServer::start(true, "detritus/").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ServerConfig {
+        bind: listener.local_addr().unwrap(),
+        data_dir: server.root.path().to_path_buf(),
+        max_dump_bytes: 1024 * 1024,
+        token_store: TokenStore::load(&server.root.path().join("tokens.toml"))
+            .await
+            .unwrap(),
+        rate_limit: RateLimitConfig::default(),
+        retention: RetentionConfig::default(),
+        schema_registry: SchemaRegistry::empty(),
+    };
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        serve_with_shutdown(listener, config, std::future::pending()),
+    )
+    .await
+    .expect("contended startup must not wait for the lock")
+    .expect_err("second server must not serve from the same root");
+    let detritus_server::ServerError::Storage(error) = error else {
+        panic!("expected storage error, got {error}");
+    };
+    assert_eq!(
+        std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+
+    let root = server.stop().await;
+    TestServer::start_with_root(root, true, "detritus/")
+        .await
+        .stop()
+        .await;
+}
+
 #[tokio::test]
 async fn fence_storage_error_blocks_ingest_and_purge() {
     let server = TestServer::start(true, "detritus/").await;
     let root = server.root.path();
+    let digest = hex::encode(Sha256::digest(format!("{PROJECT}\0{CRASH_SOURCE}")));
     write(
-        &root.join("purged-sources").join(PROJECT),
+        &root.join("purged-sources").join(digest),
         b"not a directory",
     )
     .await;

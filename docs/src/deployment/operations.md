@@ -45,6 +45,18 @@ crashes_burst = 5
 
 Every request except `/healthz` and `/metrics` requires `Authorization: Bearer <token>`.
 
+## Storage requirements
+
+Run only one `detritusd` instance per `--data-dir`. Startup requires a
+case-sensitive Unix filesystem that supports directory `fsync`. The server holds
+an exclusive advisory lock on the data directory itself until shutdown finishes
+and refuses to start on a case-insensitive volume so distinct `project` or
+`source_id` names cannot alias in `logs/` or `crashes/by-source/`.
+
+To create `--data-dir` at startup, the server needs a readable, writable,
+searchable parent directory that already exists. A pre-provisioned data
+directory also works under a traverse-only parent.
+
 ## Request correlation and shutdown
 
 Every HTTP and gRPC response includes `x-request-id`. The server preserves a
@@ -92,6 +104,8 @@ because the corrupt index may still reference live blobs. Blob cleanup resumes
 after the index is repaired, removed, or expires. Corrupt crash indexes belonging
 to a purged source do not expire; repair the index and retry the purge so blob
 cleanup can resume.
+If an expired index is unlinked but syncing its directory fails, the janitor
+skips blob deletion until the index directories can be synced.
 
 ## Purging a source
 
@@ -110,13 +124,16 @@ Send `POST /v1/admin/purge-source` with `Authorization: Bearer <token>`,
 ```
 
 The server permanently fences the exact `(project, install_id)` before draining
-its log writer or deleting data. Creating `--data-dir` on startup requires a
-readable, writable, searchable parent directory so the server can make the
-storage root durable before serving; a pre-provisioned `--data-dir` also works
-under a traverse-only parent. The fence survives restarts and retention
+its log writer or deleting data. The fence survives restarts and retention
 sweeps. Later log exports return gRPC `FailedPrecondition`; crash uploads that
 have not yet been published when the fence is set return HTTP `410 Gone`, even
 if they started before the purge.
+
+To clear a mistaken fence, stop the server, remove its empty
+`purged-sources/<sha256>/` directory, then restart. The digest is the lowercase
+hexadecimal SHA-256 of `<project>\0<source-id>`, where `\0` is one NUL byte.
+Removing the marker allows new writes; it does not restore deleted data.
+Preserve empty directories when backing up and restoring the data directory.
 
 The server checks crash references before deleting source files. A logs-only
 purge does not check other sources' indexes. Dumps and attachments referenced
@@ -124,6 +141,8 @@ only by the target source are removed before its crash indexes. If deletion
 fails, the fence stays in place and retention keeps any remaining crash indexes
 for the retry. Retry the same request after fixing the storage error or
 repairing an unreadable index.
+
+Purge does not sweep staging files left in `tmp/` by an abrupt crash.
 
 A successful response is `200 OK` with `logs_deleted`, `indexes_deleted`,
 `blobs_deleted`, and `bytes_freed`. Purging an unknown or already deleted

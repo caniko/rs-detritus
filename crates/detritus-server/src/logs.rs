@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use chrono::{NaiveDate, Utc};
 use detritus_protocol::{
@@ -138,7 +141,11 @@ impl LogsHandler {
 
         // Validate every source and enqueue under the same lock as purge.
         let _guard = self.maintenance.lock().await;
+        let mut checked_sources = HashSet::new();
         for (source, _) in &batch {
+            if !checked_sources.insert(source) {
+                continue;
+            }
             let purged = self
                 .writers
                 .storage

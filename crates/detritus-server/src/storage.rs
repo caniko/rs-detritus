@@ -5,6 +5,7 @@ use std::{
 
 use chrono::NaiveDate;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -41,6 +42,40 @@ impl StoragePaths {
     /// Returns the storage root directory.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub(crate) fn lock_exclusive(&self) -> io::Result<std::fs::File> {
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open(&self.data_dir)?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .map_err(|errno| {
+                    let error = io::Error::from(errno);
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "storage data_dir is already locked by another detritusd instance",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "storage directory locking requires Unix",
+            ))
+        }
+    }
+
+    pub(crate) async fn verify_case_sensitive(&self) -> io::Result<()> {
+        let token = uuid::Uuid::new_v4().simple();
+        let lower = format!(".case-probe-{token}-a");
+        let upper = format!(".case-probe-{token}-A");
+        verify_case_sensitive_in(&self.tmp_dir(), &lower, &upper).await
     }
 
     pub(crate) async fn contains_dir(&self, path: &Path) -> io::Result<bool> {
@@ -159,7 +194,12 @@ impl StoragePaths {
     fn source_fence_dir(&self, project: &str, source: &str) -> io::Result<PathBuf> {
         validate_component("project", project).map_err(io::Error::other)?;
         validate_component("source", source).map_err(io::Error::other)?;
-        Ok(self.purged_sources_dir().join(project).join(source))
+        let digest = Sha256::new()
+            .chain_update(project.as_bytes())
+            .chain_update(b"\0")
+            .chain_update(source.as_bytes())
+            .finalize();
+        Ok(self.purged_sources_dir().join(hex::encode(digest)))
     }
 
     pub(crate) async fn is_source_purged(&self, project: &str, source: &str) -> io::Result<bool> {
@@ -172,17 +212,12 @@ impl StoragePaths {
         self.ensure_fence_root_exists().await?;
         let dir = self.source_fence_dir(project, source)?;
         if !self.contains_dir(&dir).await? {
-            fs::create_dir_all(&dir).await?;
+            fs::create_dir(&dir).await?;
         }
-        // Sync the marker and every ancestor through `purged-sources`, even on retry:
-        // a prior attempt may have created them before syncing.
-        let fence_root = self.purged_sources_dir();
-        for path in dir.ancestors() {
-            sync_directory(path).await?;
-            if path == fence_root {
-                break;
-            }
-        }
+        // Sync both directories even on retry: the marker may already exist
+        // after a failed sync.
+        sync_directory(&dir).await?;
+        sync_directory(&self.purged_sources_dir()).await?;
         Ok(())
     }
 
@@ -257,6 +292,46 @@ async fn open_directory_for_sync(path: &Path) -> io::Result<fs::File> {
 
 pub(crate) async fn sync_directory(path: &Path) -> io::Result<()> {
     open_directory_for_sync(path).await?.sync_all().await
+}
+
+struct ProbeGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn verify_case_sensitive_in(
+    dir: &Path,
+    lower_name: &str,
+    upper_name: &str,
+) -> io::Result<()> {
+    let lower_path = dir.join(lower_name);
+    let upper_path = dir.join(upper_name);
+    let _file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lower_path)
+        .await?;
+    let mut guard = ProbeGuard {
+        path: Some(lower_path.clone()),
+    };
+    let probe = fs::symlink_metadata(&upper_path).await;
+    let cleanup = fs::remove_file(&lower_path).await;
+    guard.path = None;
+    match probe {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "storage data_dir must reside on a case-sensitive filesystem",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => cleanup,
+        Err(error) => Err(error),
+    }
 }
 
 #[doc(hidden)]
@@ -384,8 +459,7 @@ mod tests {
         );
         let marker = data_dir
             .join("purged-sources")
-            .join("detritus")
-            .join("install-1");
+            .join("ccd1d1c7c8bbde1c8b72268c912350d269378c15fcdbafc1112fc2551ec31e02");
         assert!(marker.is_dir());
         assert!(
             fs::read_dir(&marker)
@@ -394,6 +468,69 @@ mod tests {
                 .next_entry()
                 .await
                 .expect("next entry")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn fence_paths_distinguish_case() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+        let upper = storage.source_fence_dir("Detritus", "Install-A").unwrap();
+        let lower = storage.source_fence_dir("detritus", "install-a").unwrap();
+        assert_ne!(upper, lower);
+        storage
+            .mark_source_purged("Detritus", "Install-A")
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .is_source_purged("Detritus", "Install-A")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .is_source_purged("detritus", "install-a")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn verify_case_sensitive_accepts_case_sensitive_and_rejects_aliasing() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StoragePaths::new(root.path().to_path_buf());
+        storage.prepare().await.unwrap();
+
+        storage.verify_case_sensitive().await.unwrap();
+        assert!(
+            fs::read_dir(storage.tmp_dir())
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let err =
+            verify_case_sensitive_in(&storage.tmp_dir(), ".case-probe-alias", ".case-probe-alias")
+                .await
+                .expect_err("aliasing probe must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            fs::read_dir(storage.tmp_dir())
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
                 .is_none()
         );
     }
