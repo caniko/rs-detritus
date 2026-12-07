@@ -47,14 +47,16 @@ Every request except `/healthz` and `/metrics` requires `Authorization: Bearer <
 
 ## Storage requirements
 
-Run only one `detritusd` instance per `--data-dir`. Startup requires a
-case-sensitive Unix filesystem that supports directory `fsync`. On macOS, use
-a case-sensitive APFS volume. The server holds an exclusive advisory lock on
-the data directory itself until shutdown finishes. Both `project` and
-`source_id` path components must be ASCII; UUID source IDs must be lowercase
-and hyphenated. Startup rejects existing non-ASCII project or source
-directories under `logs/` or `crashes/by-source/`; rename or remove them
-offline before upgrading.
+Run only one `detritusd` instance per `--data-dir`. Startup requires a Unix
+filesystem that supports directory `fsync` (both Linux filesystems and standard
+macOS APFS volumes are supported). The server holds an exclusive advisory lock
+on the data directory itself until shutdown finishes. Both `project` and
+`source_id` path components must be lowercase ASCII; UUID source IDs must be
+lowercase and hyphenated. Startup rejects existing uppercase or non-ASCII
+project or non-UUID source directories under `logs/` or `crashes/by-source/`;
+rename or remove them offline before upgrading (legacy uppercase or unhyphenated
+UUID source directories are accepted so purging the canonical lowercase UUID
+can delete them).
 
 To create `--data-dir` at startup, the server needs a readable, writable,
 searchable parent directory that already exists. A pre-provisioned data

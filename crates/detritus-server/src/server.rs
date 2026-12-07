@@ -140,7 +140,7 @@ pub async fn serve_with_shutdown(
     storage
         .run_blocking(move || {
             setup_storage.prepare_subdirs()?;
-            setup_storage.verify_case_sensitive()
+            setup_storage.verify_storage_layout()
         })
         .await
         .map_err(StorageError::from)?;

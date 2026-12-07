@@ -38,7 +38,7 @@ impl SourceKey {
                     .as_bytes()
         {
             return Err(StorageError::InvalidComponent {
-                name: "source",
+                name: "source_id",
                 value: source_id,
             });
         }
@@ -163,41 +163,21 @@ impl StoragePaths {
         }
     }
 
-    pub(crate) fn verify_case_sensitive(&self) -> io::Result<()> {
-        let token = uuid::Uuid::new_v4();
-        self.verify_case_sensitive_with_token(
-            token
-                .simple()
-                .encode_lower(&mut uuid::Uuid::encode_buffer()),
-        )
-    }
-
-    fn verify_case_sensitive_with_token(&self, token: &str) -> io::Result<()> {
+    pub(crate) fn verify_storage_layout(&self) -> io::Result<()> {
         let root = std::fs::metadata(&self.data_dir)?;
         for dir in STORAGE_DIRS {
             check_storage_dir(&self.data_dir.join(dir), &root)?;
         }
 
-        let name = format!(".case-probe-{token}-a");
-        let alias = format!(".case-probe-{token}-A");
-        let probe = |dir: &Path| {
-            remove_stale_case_probes(dir)?;
-            verify_case_sensitive_in(dir, &name, &alias)
-        };
-        probe(&self.data_dir)?;
-        probe(&self.tmp_dir())?;
-        probe(&self.purged_sources_dir())?;
         for dir in [self.data_dir.join("logs"), self.indexes_dir()] {
-            probe(&dir)?;
             for project in std::fs::read_dir(dir)? {
                 let project = project?;
-                ensure_ascii_dir_name(&project.file_name(), "project")?;
+                ensure_lowercase_ascii_dir_name(&project.file_name(), "project", false)?;
                 let path = project.path();
                 check_storage_dir(&path, &root)?;
-                probe(&path)?;
                 for source in std::fs::read_dir(&path)? {
                     let source = source?;
-                    ensure_ascii_dir_name(&source.file_name(), "source")?;
+                    ensure_lowercase_ascii_dir_name(&source.file_name(), "source", true)?;
                     check_storage_dir(&source.path(), &root)?;
                 }
             }
@@ -237,25 +217,29 @@ impl StoragePaths {
 
     /// Finds exact source directories and legacy spellings of the same UUID.
     pub(crate) async fn matching_source_dirs(&self, canonical: &Path) -> io::Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
-        if self.contains_dir(canonical).await? {
-            dirs.push(canonical.to_owned());
-        }
         let name = canonical.file_name().and_then(|name| name.to_str());
         let Some(uuid) = name.and_then(|name| uuid::Uuid::try_parse(name).ok()) else {
-            return Ok(dirs);
+            return if self.contains_dir(canonical).await? {
+                Ok(vec![canonical.to_owned()])
+            } else {
+                Ok(Vec::new())
+            };
         };
         let project = canonical
             .parent()
             .expect("source directory includes its project");
         if !self.contains_dir(project).await? {
-            return Ok(dirs);
+            return Ok(Vec::new());
         }
+        // Enumerate `project` rather than probing `canonical` first so a legacy
+        // uppercase UUID on case-insensitive APFS is returned once with its
+        // exact on-disk path (matching `walk_files` exclusion and avoiding
+        // double-counting).
+        let mut dirs = Vec::new();
         let mut entries = fs::read_dir(project).await?;
         while let Some(entry) = entries.next_entry().await? {
             let filename = entry.file_name();
             if let Some(alias) = filename.to_str()
-                && Some(alias) != name
                 && uuid::Uuid::try_parse(alias) == Ok(uuid)
             {
                 let path = entry.path();
@@ -505,68 +489,24 @@ fn check_storage_dir(path: &Path, root: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_ascii_dir_name(name: &std::ffi::OsStr, kind: &str) -> io::Result<()> {
-    if name.to_str().is_some_and(str::is_ascii) {
+fn ensure_lowercase_ascii_dir_name(
+    name: &std::ffi::OsStr,
+    kind: &str,
+    allow_legacy_uuid: bool,
+) -> io::Result<()> {
+    if let Some(value) = name.to_str()
+        && value.is_ascii()
+        && (!value.bytes().any(|byte| byte.is_ascii_uppercase())
+            || (allow_legacy_uuid && uuid::Uuid::try_parse(value).is_ok()))
+    {
         Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "non-ASCII {kind} directory in storage root; rename or remove it offline before starting"
+                "non-lowercase or non-ASCII {kind} directory in storage root; rename or remove it offline before starting"
             ),
         ))
-    }
-}
-
-fn is_stale_case_probe_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|value| value.strip_prefix(".case-probe-"))
-        .and_then(|value| value.strip_suffix("-a"))
-        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn remove_stale_case_probes(dir: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if is_stale_case_probe_name(&entry.file_name()) && entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-struct ProbeGuard<'a> {
-    path: Option<&'a Path>,
-}
-
-impl Drop for ProbeGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn verify_case_sensitive_in(dir: &Path, name: &str, alias: &str) -> io::Result<()> {
-    let path = dir.join(name);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    let mut guard = ProbeGuard { path: Some(&path) };
-    let probe = std::fs::symlink_metadata(dir.join(alias));
-    std::fs::remove_file(&path)?;
-    guard.path = None;
-    match probe {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "storage filesystem is not case-sensitive in {}",
-                dir.display()
-            ),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
     }
 }
 
@@ -575,7 +515,7 @@ fn verify_case_sensitive_in(dir: &Path, name: &str, alias: &str) -> io::Result<(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StorageError {
-    /// Storage path component was not a valid single ASCII name of at most 255 bytes.
+    /// Storage path component was not a valid single lowercase ASCII name of at most 255 bytes.
     #[error("invalid storage path component `{name}`: `{value}`")]
     InvalidComponent { name: &'static str, value: String },
     /// Filesystem operation failed.
@@ -586,6 +526,7 @@ pub enum StorageError {
 pub(crate) fn validate_component(name: &'static str, value: &str) -> Result<(), StorageError> {
     let invalid = value.len() > 255
         || !value.is_ascii()
+        || value.bytes().any(|byte| byte.is_ascii_uppercase())
         || value.contains(['/', '\\', '\0'])
         || !matches!(
             Path::new(value).components().next(),
@@ -614,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn source_key_requires_canonical_uuid_spelling() {
         let uuid = uuid::Uuid::parse_str("abcdef01-2345-6789-abcd-ef0123456789").unwrap();
         let canonical = uuid.to_string();
@@ -631,7 +573,7 @@ mod tests {
         ] {
             assert!(matches!(
                 SourceKey::new("detritus".into(), value.clone()),
-                Err(StorageError::InvalidComponent { name: "source", value: rejected }) if rejected == value
+                Err(StorageError::InvalidComponent { name: "source_id", value: rejected }) if rejected == value
             ));
         }
     }
@@ -656,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn source_key_rejects_non_ascii_components() {
         for value in ["café", "cafe\u{301}"] {
             assert!(matches!(
@@ -677,6 +620,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn in_flight_blocking_operation_keeps_root_locked_after_runtime_shutdown() {
         use std::{sync::mpsc, time::Duration};
 
@@ -755,50 +699,57 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn verify_case_sensitive_rejects_legacy_non_ascii_directories() {
-        // U+212A (Kelvin sign) canonically decomposes to ASCII 'K' on APFS.
+    async fn verify_storage_layout_rejects_legacy_aliasing_and_symlinks() {
         let root = tempfile::tempdir().unwrap();
         let storage = StoragePaths::new(root.path().to_path_buf());
         storage.prepare().await.unwrap();
-        let legacy_project = root.path().join("logs").join("\u{212a}");
-        std::fs::create_dir(&legacy_project).unwrap();
-        let error = storage
-            .verify_case_sensitive()
-            .expect_err("non-ASCII project dir must fail startup");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        std::fs::remove_dir(&legacy_project).unwrap();
 
-        let legacy_source = root.path().join("logs").join("detritus").join("\u{212a}");
-        std::fs::create_dir_all(&legacy_source).unwrap();
-        let error = storage
-            .verify_case_sensitive()
-            .expect_err("non-ASCII source dir must fail startup");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        std::fs::remove_dir(&legacy_source).unwrap();
+        // U+212A (Kelvin sign) and uppercase names could alias lowercase ASCII on APFS.
+        for bad_project in ["\u{212a}", "Detritus"] {
+            let legacy_project = root.path().join("logs").join(bad_project);
+            std::fs::create_dir(&legacy_project).unwrap();
+            let error = storage
+                .verify_storage_layout()
+                .expect_err("non-lowercase or non-ASCII project dir must fail startup");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            std::fs::remove_dir(&legacy_project).unwrap();
+        }
 
-        // Stale regular probe files from a killed startup are cleaned up,
-        // while arbitrary regular files under logs/ or a project still fail.
-        let root_probe = root
-            .path()
-            .join("logs")
-            .join(".case-probe-0123456789abcdef0123456789abcdef-a");
-        let project_probe = root
+        for bad_source in ["\u{212a}", "Install-A"] {
+            let legacy_source = root.path().join("logs").join("detritus").join(bad_source);
+            std::fs::create_dir_all(&legacy_source).unwrap();
+            let error = storage
+                .verify_storage_layout()
+                .expect_err("non-lowercase or non-ASCII non-UUID source dir must fail startup");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            std::fs::remove_dir(&legacy_source).unwrap();
+        }
+
+        // Legacy uppercase UUID source directories remain loadable so canonical purges can delete them.
+        let legacy_uuid = root
             .path()
             .join("logs")
             .join("detritus")
-            .join(".case-probe-fedcba9876543210fedcba9876543210-a");
-        std::fs::write(&root_probe, b"").unwrap();
-        std::fs::write(&project_probe, b"").unwrap();
-        storage.verify_case_sensitive().unwrap();
-        assert!(!root_probe.exists());
-        assert!(!project_probe.exists());
+            .join("11111111-1111-1111-1111-11111111111A");
+        std::fs::create_dir_all(&legacy_uuid).unwrap();
+        storage.verify_storage_layout().unwrap();
+        std::fs::remove_dir(&legacy_uuid).unwrap();
 
         let rogue = root.path().join("logs").join("detritus").join("rogue-file");
         std::fs::write(&rogue, b"not a directory").unwrap();
         let error = storage
-            .verify_case_sensitive()
-            .expect_err("non-probe regular file must still fail startup");
+            .verify_storage_layout()
+            .expect_err("regular file under project must fail startup");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_file(&rogue).unwrap();
+
+        for relative in ["logs", "crashes/by-source"] {
+            let path = root.path().join(relative).join("invalid-project");
+            std::os::unix::fs::symlink(root.path(), &path).unwrap();
+            let error = storage.verify_storage_layout().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            fs::remove_file(path).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -851,92 +802,24 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
+    #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn fence_paths_distinguish_case() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StoragePaths::new(root.path().to_path_buf());
-        storage.prepare().await.unwrap();
-        let upper = storage.source_fence_dir("Detritus", "Install-A");
-        let lower = storage.source_fence_dir("detritus", "install-a");
-        assert_ne!(upper, lower);
-        storage
-            .mark_source_purged("Detritus", "Install-A")
-            .await
-            .unwrap();
-        assert!(
-            storage
-                .is_source_purged("Detritus", "Install-A")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !storage
-                .is_source_purged("detritus", "install-a")
-                .await
-                .unwrap()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    async fn filesystem_probe_rejects_case_alias_and_cleans_up() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StoragePaths::new(root.path().to_path_buf());
-        storage.prepare().await.unwrap();
-        storage.verify_case_sensitive().unwrap();
-
-        // Make the alternate lookup resolve on a filesystem that normally
-        // distinguishes the spellings, without requiring a separate mount.
-        let path = storage.tmp_dir().join("-A");
-        fs::write(&path, b"alias target").await.unwrap();
-        let error = verify_case_sensitive_in(&storage.tmp_dir(), "-a", "-A").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(!storage.tmp_dir().join("-a").exists());
-        assert_eq!(fs::read(&path).await.unwrap(), b"alias target");
-        fs::remove_file(path).await.unwrap();
-        assert!(
-            std::fs::read_dir(storage.tmp_dir())
-                .unwrap()
-                .next()
-                .is_none()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn filesystem_probes_cover_data_paths_and_existing_projects() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StoragePaths::new(root.path().to_path_buf());
-        storage.prepare().await.unwrap();
-        for relative in [
-            "",
-            "tmp",
-            "purged-sources",
-            "logs",
-            "logs/project",
-            "crashes/by-source",
-            "crashes/by-source/project",
-        ] {
-            let dir = root.path().join(relative);
-            fs::create_dir_all(&dir).await.unwrap();
-            let alias = dir.join(".case-probe-test-A");
-            fs::write(&alias, b"alias target").await.unwrap();
-            let error = storage
-                .verify_case_sensitive_with_token("test")
-                .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{relative}");
-            fs::remove_file(alias).await.unwrap();
-        }
-        storage.verify_case_sensitive().unwrap();
-        for relative in ["logs", "crashes/by-source"] {
-            let path = root.path().join(relative).join("invalid-project");
-            std::os::unix::fs::symlink(root.path(), &path).unwrap();
-            let error = storage.verify_case_sensitive().unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            fs::remove_file(path).await.unwrap();
+    fn source_key_rejects_uppercase_components() {
+        for bad in ["Detritus", "A", "proj-Z"] {
+            assert!(matches!(
+                SourceKey::new(bad.into(), "install-a".into()),
+                Err(StorageError::InvalidComponent {
+                    name: "project",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                SourceKey::new("detritus".into(), bad.into()),
+                Err(StorageError::InvalidComponent {
+                    name: "source_id",
+                    ..
+                })
+            ));
         }
     }
 
