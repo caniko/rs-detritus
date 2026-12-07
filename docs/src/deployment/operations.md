@@ -53,8 +53,8 @@ on the data directory itself until shutdown finishes. Every checked storage
 directory (`logs/`, `crashes/`, `crashes/by-hash/`, `crashes/by-source/`,
 `purged-sources/`, `tmp/`, and existing project and source subdirectories) must
 be a real non-symlink directory on the same filesystem as `--data-dir`; a
-symlink or separate mount (such as mounting `logs/` on another volume) fails
-startup. Both `project` and `source_id` path components must be lowercase
+symlink or a mount on a different filesystem (such as mounting `logs/` on
+another volume) fails startup. Both `project` and `source_id` path components must be lowercase
 ASCII; UUID source IDs must be lowercase and hyphenated. Startup rejects
 existing uppercase or non-ASCII project or non-UUID source directories under
 `logs/` or `crashes/by-source/`; rename or remove them offline before upgrading

@@ -363,7 +363,13 @@ const QUARANTINE_PREFIX: &str = "detritus-fenced-";
 fn is_shipper_quarantine_name(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .and_then(|value| value.strip_prefix(QUARANTINE_PREFIX))
-        .is_some_and(|suffix| uuid::Uuid::try_parse(suffix).is_ok())
+        .is_some_and(|suffix| {
+            suffix.len() == 36
+                && uuid::Uuid::try_parse(suffix).is_ok_and(|uuid| {
+                    uuid.get_version() == Some(uuid::Version::Random)
+                        && uuid.hyphenated().to_string() == suffix
+                })
+        })
 }
 
 fn cleanup_discarded(discarded: &Path) {
