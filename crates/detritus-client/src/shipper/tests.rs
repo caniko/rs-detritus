@@ -61,6 +61,10 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
         .path()
         .join("discarded/detritus-fenced-22222222222242228222222222222222");
     fs::create_dir_all(&unhyphenated_prefixed).unwrap();
+    let non_rfc4122_prefixed = root
+        .path()
+        .join("discarded/detritus-fenced-11111111-1111-4111-1111-111111111111");
+    fs::create_dir_all(&non_rfc4122_prefixed).unwrap();
     let unrelated_dir = root.path().join("discarded/user-notes");
     fs::create_dir_all(&unrelated_dir).unwrap();
     let unrelated_file = root.path().join("discarded/keep.txt");
@@ -107,6 +111,7 @@ async fn assert_fenced_entry_is_discarded(stored_config: bool) {
     assert_eq!(shipped, 1);
     assert!(!residue.exists());
     assert!(unhyphenated_prefixed.is_dir());
+    assert!(non_rfc4122_prefixed.is_dir());
     assert!(unrelated_dir.is_dir());
     assert_eq!(fs::read(&unrelated_file).unwrap(), b"keep");
     assert!(!root.path().join("pending/01-fenced").exists());

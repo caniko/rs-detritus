@@ -366,7 +366,8 @@ fn is_shipper_quarantine_name(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|suffix| {
             suffix.len() == 36
                 && uuid::Uuid::try_parse(suffix).is_ok_and(|uuid| {
-                    uuid.get_version() == Some(uuid::Version::Random)
+                    uuid.get_variant() == uuid::Variant::RFC4122
+                        && uuid.get_version() == Some(uuid::Version::Random)
                         && uuid.hyphenated().to_string() == suffix
                 })
         })
