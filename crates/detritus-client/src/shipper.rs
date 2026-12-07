@@ -180,10 +180,10 @@ pub enum ShipError {
 
 /// Ships pending crash artifacts and moves successful entries to `sent/`.
 ///
-/// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
-/// from the upload origin are discarded so other crashes can ship; bare `410`
-/// responses or cross-origin redirects return [`ShipError::Status`] and remain
-/// pending.
+/// A `410 Gone` leaves the entry pending and returns [`ShipError::Status`]
+/// unless the response carries `x-detritus-error: source_purged` and its final
+/// origin matches the upload origin, in which case the entry is discarded so
+/// other crashes can ship.
 ///
 /// A filesystem lock on `spool_dir/.lock` prevents two processes from scanning
 /// the same pending directory concurrently. One spool directory per process is
@@ -256,10 +256,10 @@ async fn ship_pending_with_client(
 
 /// Ships pending crash artifacts using each entry's stored endpoint.
 ///
-/// Entries rejected with `410 Gone` carrying `x-detritus-error: source_purged`
-/// from the upload origin are discarded so other crashes can ship; bare `410`
-/// responses or cross-origin redirects return [`ShipError::Status`] and remain
-/// pending.
+/// A `410 Gone` leaves the entry pending and returns [`ShipError::Status`]
+/// unless the response carries `x-detritus-error: source_purged` and its final
+/// origin matches the upload origin, in which case the entry is discarded so
+/// other crashes can ship.
 ///
 /// The caller supplies the bearer token. The token is never read from the spool;
 /// each pending entry only contributes its stored endpoint and sent-entry
