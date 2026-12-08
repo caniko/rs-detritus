@@ -81,7 +81,7 @@ impl CrashShipper {
     ///
     /// # Errors
     ///
-    /// See [`ship_pending_crashes_with_config`]. Failed entries remain pending.
+    /// See [`ship_pending_crashes_with_config`].
     pub async fn ship_pending(
         &self,
         spool_dir: impl AsRef<Path>,
@@ -180,6 +180,11 @@ pub enum ShipError {
 
 /// Ships pending crash artifacts and moves successful entries to `sent/`.
 ///
+/// A `410 Gone` leaves the entry pending and returns [`ShipError::Status`]
+/// unless the response carries `x-detritus-error: source_purged` and its final
+/// origin matches the upload origin, in which case the entry is discarded so
+/// other crashes can ship.
+///
 /// A filesystem lock on `spool_dir/.lock` prevents two processes from scanning
 /// the same pending directory concurrently. One spool directory per process is
 /// still the recommended default.
@@ -207,7 +212,8 @@ pub async fn ship_pending_crashes(
 /// stored metadata cannot be parsed, [`ShipError::Protocol`] if multipart
 /// encoding fails, [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if the upload request fails, or
-/// [`ShipError::Status`] if the server rejects an upload.
+/// [`ShipError::Status`] if the server rejects an upload without the
+/// `410 Gone` + `x-detritus-error: source_purged` fence marker.
 pub async fn ship_pending_crashes_with_config(
     spool_dir: impl AsRef<Path>,
     endpoint: Url,
@@ -230,19 +236,30 @@ async fn ship_pending_with_client(
     let _lock = SpoolLock::acquire(spool_dir)?;
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
+    let discarded = spool_dir.join("discarded");
+    cleanup_discarded(&discarded);
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
     cleanup_sent(&sent, DEFAULT_SENT_RETENTION_DAYS)?;
 
     let mut shipped = 0;
     for entry in pending_entries(&pending)? {
-        ship_one(&entry, &sent, endpoint, token, config, client).await?;
-        shipped += 1;
+        if matches!(
+            ship_one(&entry, &sent, &discarded, endpoint, token, config, client).await?,
+            UploadOutcome::Accepted
+        ) {
+            shipped += 1;
+        }
     }
     Ok(shipped)
 }
 
 /// Ships pending crash artifacts using each entry's stored endpoint.
+///
+/// A `410 Gone` leaves the entry pending and returns [`ShipError::Status`]
+/// unless the response carries `x-detritus-error: source_purged` and its final
+/// origin matches the upload origin, in which case the entry is discarded so
+/// other crashes can ship.
 ///
 /// The caller supplies the bearer token. The token is never read from the spool;
 /// each pending entry only contributes its stored endpoint and sent-entry
@@ -260,7 +277,8 @@ async fn ship_pending_with_client(
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::InvalidToken`] for malformed bearer headers,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload. The first error aborts the run.
+/// the server rejects an upload without the `410 Gone` +
+/// `x-detritus-error: source_purged` fence marker. The first error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -285,7 +303,8 @@ pub async fn ship_pending_crashes_using_stored_config(
 /// [`ShipError::MissingStoredConfig`] if a pending entry lacks a usable
 /// `sdk-config.json`, [`ShipError::Protocol`] if multipart encoding fails,
 /// [`ShipError::Http`] if an upload request fails, or [`ShipError::Status`] if
-/// the server rejects an upload. The first error aborts the run.
+/// the server rejects an upload without the `410 Gone` +
+/// `x-detritus-error: source_purged` fence marker. The first error aborts the run.
 pub async fn ship_pending_crashes_using_stored_config_with_config(
     spool_dir: impl AsRef<Path>,
     token: SecretString,
@@ -306,6 +325,8 @@ async fn ship_stored_with_client(
     let _lock = SpoolLock::acquire(spool_dir)?;
     let pending = spool_dir.join("pending");
     let sent = spool_dir.join("sent");
+    let discarded = spool_dir.join("discarded");
+    cleanup_discarded(&discarded);
     fs::create_dir_all(&pending)?;
     fs::create_dir_all(&sent)?;
 
@@ -313,9 +334,13 @@ async fn ship_stored_with_client(
     let mut max_retention_days = None;
     for entry in pending_entries(&pending)? {
         let (endpoint, retention_days) = resolve_stored_endpoint(&entry)?;
-        ship_one(&entry, &sent, &endpoint, token, config, client).await?;
-        record_retention(&mut max_retention_days, retention_days);
-        shipped += 1;
+        if matches!(
+            ship_one(&entry, &sent, &discarded, &endpoint, token, config, client).await?,
+            UploadOutcome::Accepted
+        ) {
+            record_retention(&mut max_retention_days, retention_days);
+            shipped += 1;
+        }
     }
     cleanup_sent(&sent, retention_or_default(max_retention_days))?;
     Ok(shipped)
@@ -335,26 +360,179 @@ fn pending_entries(pending: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
+const DETRITUS_ERROR_HEADER: &str = "x-detritus-error";
+const SOURCE_PURGED_MARKER: &str = "source_purged";
+const QUARANTINE_PREFIX: &str = "detritus-fenced-";
+
+fn is_shipper_quarantine_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|value| value.strip_prefix(QUARANTINE_PREFIX))
+        .is_some_and(|suffix| {
+            suffix.len() == 36
+                && uuid::Uuid::try_parse(suffix).is_ok_and(|uuid| {
+                    uuid.get_variant() == uuid::Variant::RFC4122
+                        && uuid.get_version() == Some(uuid::Version::Random)
+                        && uuid.hyphenated().to_string() == suffix
+                })
+        })
+}
+
+fn cleanup_discarded(discarded: &Path) {
+    match fs::symlink_metadata(discarded) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            tracing::warn!(
+                path = %discarded.display(),
+                "discarded spool path is not a directory; skipping residue cleanup"
+            );
+            return;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %discarded.display(),
+                "could not inspect discarded spool directory; will retry later"
+            );
+            return;
+        }
+    }
+    let entries = match fs::read_dir(discarded) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %discarded.display(),
+                "could not read discarded spool directory; will retry later"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, "could not read discarded spool entry; will retry later");
+                continue;
+            }
+        };
+        if !is_shipper_quarantine_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let remove = match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = remove {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "could not remove quarantined crash residue; will retry later"
+            );
+        }
+    }
+}
+
+fn ensure_discarded_dir(discarded: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(discarded) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "discarded spool path must be a real directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::create_dir(discarded) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(discarded)?.is_dir() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(
+                        "discarded spool path must be a real directory",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+enum UploadOutcome {
+    Accepted,
+    Gone,
+}
+
+enum PostOutcome {
+    Accepted,
+    Gone(reqwest::Response),
+}
+
 async fn ship_one(
     entry: &Path,
     sent: &Path,
+    discarded: &Path,
     endpoint: &Url,
     token: &SecretString,
     config: &ShipConfig,
     client: &reqwest::Client,
-) -> Result<(), ShipError> {
+) -> Result<UploadOutcome, ShipError> {
     let envelope = read_envelope(entry)?;
-    post_envelope(endpoint, token, &envelope, config, client).await?;
-    let destination = sent.join(
-        entry
-            .file_name()
-            .ok_or_else(|| io::Error::other("pending entry has no file name"))?,
-    );
-    if destination.exists() {
-        fs::remove_dir_all(&destination)?;
+    match post_envelope(endpoint, token, &envelope, config, client).await? {
+        PostOutcome::Gone(mut response) => {
+            // Quarantine out of pending/ before any further await so scan
+            // cancellation cannot leave an already-rejected crash blocking the spool.
+            ensure_discarded_dir(discarded)?;
+            let destination =
+                discarded.join(format!("{QUARANTINE_PREFIX}{}", uuid::Uuid::new_v4()));
+            fs::rename(entry, &destination)?;
+            if let Err(error) = fs::remove_dir_all(&destination) {
+                tracing::warn!(
+                    %error,
+                    path = %destination.display(),
+                    "failed to delete quarantined 410 entry; will retry on next scan"
+                );
+            }
+            tracing::warn!(entry = %entry.display(), "discarded crash rejected with 410 Gone");
+            // Keep HTTP/1 reuse for small responses without holding the spool
+            // lock indefinitely, even when the caller's client has no timeout.
+            if should_drain_gone_body(response.content_length()) {
+                let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                    let mut remaining = MAX_DRAIN_BYTES;
+                    while remaining > 0 {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) => remaining = remaining.saturating_sub(chunk.len()),
+                            Ok(None) => break,
+                            Err(error) => {
+                                tracing::debug!(%error, "could not drain 410 Gone response");
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+            Ok(UploadOutcome::Gone)
+        }
+        PostOutcome::Accepted => {
+            let destination = sent.join(
+                entry
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("pending entry has no file name"))?,
+            );
+            if destination.exists() {
+                fs::remove_dir_all(&destination)?;
+            }
+            fs::rename(entry, destination)?;
+            Ok(UploadOutcome::Accepted)
+        }
     }
-    fs::rename(entry, destination)?;
-    Ok(())
+}
+
+const MAX_DRAIN_BYTES: usize = 4096;
+
+fn should_drain_gone_body(content_length: Option<u64>) -> bool {
+    content_length.is_some_and(|len| len <= MAX_DRAIN_BYTES as u64)
 }
 
 fn read_envelope(entry: &Path) -> Result<CrashEnvelope, ShipError> {
@@ -394,7 +572,7 @@ async fn post_envelope(
     envelope: &CrashEnvelope,
     config: &ShipConfig,
     client: &reqwest::Client,
-) -> Result<(), ShipError> {
+) -> Result<PostOutcome, ShipError> {
     install_default_crypto_provider();
 
     // Build a locally-owned envelope with compressed bytes plus the matching
@@ -444,6 +622,7 @@ async fn post_envelope(
         .await?;
 
     let url = crash_url(endpoint);
+    let origin = url.origin();
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
         .map_err(|_| ShipError::InvalidToken)?;
     authorization.set_sensitive(true);
@@ -460,15 +639,24 @@ async fn post_envelope(
         .body(body)
         .send()
         .await?;
-    if response.status().is_success() {
-        // HTTP/1 connections return to the pool only after the response body is
-        // consumed. Stream and discard it to keep memory bounded; the client's
-        // read and total timeouts also apply while draining.
-        while response.chunk().await?.is_some() {}
-        Ok(())
-    } else {
-        Err(ShipError::Status(response.status()))
+    let status = response.status();
+    let is_fenced = status == reqwest::StatusCode::GONE
+        && response.url().origin() == origin
+        && response
+            .headers()
+            .get(DETRITUS_ERROR_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some(SOURCE_PURGED_MARKER);
+    if is_fenced {
+        return Ok(PostOutcome::Gone(response));
     }
+    if !status.is_success() {
+        return Err(ShipError::Status(status));
+    }
+    // HTTP/1 connections return to the pool only after the body is consumed.
+    // Stream and discard it to keep memory bounded.
+    while response.chunk().await?.is_some() {}
+    Ok(PostOutcome::Accepted)
 }
 
 fn crash_url(endpoint: &Url) -> Url {

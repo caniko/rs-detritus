@@ -9,7 +9,10 @@ use axum::{
     routing::{get, post},
 };
 use detritus_protocol::otlp::logs::LogsServiceServer;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+};
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
@@ -41,7 +44,7 @@ pub enum ServerError {
     /// Binding the listener, inspecting its address, or the running server failed.
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Preparing the on-disk storage layout failed.
+    /// Preparing or locking the on-disk storage layout failed.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// Registering the Prometheus metrics collectors failed.
@@ -95,8 +98,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
 ///
 /// # Errors
 ///
-/// Returns an error if storage preparation, metrics initialization, listener
-/// inspection, or the HTTP/gRPC server fails.
+/// Returns an error if storage preparation or locking, metrics initialization,
+/// listener inspection, or the HTTP/gRPC server fails.
 ///
 /// # Examples
 ///
@@ -130,18 +133,30 @@ pub async fn serve_with_shutdown(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServerError> {
     let storage = StoragePaths::new(config.data_dir);
-    storage.prepare().await?;
+    storage.ensure_root_dir().await?;
+    let lock = Arc::new(storage.lock_exclusive().map_err(StorageError::from)?);
+    let storage = storage.with_root_lock(lock);
+    let setup_storage = storage.clone();
+    storage
+        .run_blocking(move || {
+            setup_storage.prepare_subdirs()?;
+            setup_storage.verify_storage_layout()
+        })
+        .await
+        .map_err(StorageError::from)?;
     let metrics = Metrics::new()?;
     let rate_limiter = RateLimiter::new(config.rate_limit);
     let writers = LogWriterPool::new(storage.clone());
     // ponytail: one storage lock delays publication during a full sweep;
     // use finer-grained locking and reference tracking if sweeps get slow.
     let maintenance = Arc::new(Mutex::new(()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let janitor = spawn_janitor(
         storage.clone(),
         config.retention,
         metrics.clone(),
         maintenance.clone(),
+        shutdown_rx,
     );
     let app = app(
         AppState {
@@ -161,7 +176,8 @@ pub async fn serve_with_shutdown(
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await;
-    janitor.abort();
+    let _ = shutdown_tx.send(true);
+    let _ = janitor.await;
     let _guard = maintenance.lock().await;
     writers.shutdown().await;
     result?;

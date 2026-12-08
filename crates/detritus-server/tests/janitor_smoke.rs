@@ -60,6 +60,58 @@ async fn janitor_smoke_prunes_expired_logs_indexes_and_unreferenced_blobs() {
 }
 
 #[tokio::test]
+async fn missing_storage_root_stops_janitor_before_any_unlinks() {
+    for missing in ["crashes/by-source", "crashes/by-hash", "logs"] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let storage = StoragePaths::new(root.to_path_buf());
+        storage.prepare().await.unwrap();
+        let log = root.join("logs/detritus/install/old.ndjson");
+        write_file(&log, b"old\n").await;
+        let dump = write_blob(root, b"dump").await;
+        let attachment = write_blob(root, b"attachment").await;
+        let index = write_index(root, "install", &dump).await;
+        write_file(
+            &index,
+            &serde_json::to_vec(&json!({
+                "dump": {"sha256": dump},
+                "attachments": [{"sha256": attachment}]
+            }))
+            .unwrap(),
+        )
+        .await;
+        tokio::fs::rename(root.join(missing), root.join("hidden"))
+            .await
+            .unwrap();
+
+        let error = run_janitor_cycle(
+            &storage,
+            RetentionConfig {
+                logs_ttl_days: 0,
+                crashes_ttl_days: 0,
+                ..RetentionConfig::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(missing));
+        tokio::fs::rename(root.join("hidden"), root.join(missing))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(blob_path(root, &dump)).await.unwrap(),
+            b"dump"
+        );
+        assert_eq!(
+            tokio::fs::read(blob_path(root, &attachment)).await.unwrap(),
+            b"attachment"
+        );
+        assert!(log.exists());
+        assert!(index.exists());
+    }
+}
+
+#[tokio::test]
 async fn corrupt_index_skips_blob_sweep_without_stopping_expiry() {
     let temp = TempDir::new().expect("temp dir");
     let root = temp.path();

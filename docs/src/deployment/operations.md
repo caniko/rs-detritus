@@ -44,6 +44,37 @@ crashes_burst = 5
 
 Every request except `/healthz` and `/metrics` requires `Authorization: Bearer <token>`.
 
+## Storage requirements
+
+Run only one `detritusd` instance per `--data-dir`. Startup requires a Unix
+filesystem that supports directory `fsync` (both Linux filesystems and standard
+macOS APFS volumes are supported). The server holds an exclusive advisory lock
+on the data directory itself until shutdown finishes. Every checked storage
+directory (`logs/`, `crashes/`, `crashes/by-hash/`, `crashes/by-source/`,
+`purged-sources/`, `tmp/`, and existing project and source subdirectories) must
+be a real non-symlink directory on the same filesystem as `--data-dir`; a
+symlink or a mount on a different filesystem (such as mounting `logs/` on
+another volume) fails startup. Both `project` and `source_id` path components must be lowercase
+ASCII; UUID source IDs must be lowercase and hyphenated. Startup rejects
+existing uppercase or non-ASCII project or non-UUID source directories under
+`logs/` or `crashes/by-source/`; rename or remove them offline before upgrading
+(legacy uppercase or unhyphenated UUID source directories are accepted so
+purging the canonical lowercase UUID can delete them).
+
+Renaming directories on disk does not rewrite producer configurations, token
+scopes, `[[schema]]` registrations, or pending client crash spools. Before
+upgrading an uppercase or non-ASCII project or non-UUID source, drain or
+migrate affected client spools (clients treat `400 Bad Request` as a
+scan-aborting error), update producer `project` / `source.install_id` values
+together with token `project` / `source_prefix` scopes, update any
+`[[schema]].project` entries (a mismatch fails startup with
+`SchemaProjectMismatch`), and update any in-file JSON schema constraints on
+those identifiers (stale constraints reject ingest).
+
+To create `--data-dir` at startup, the server needs a readable, writable,
+searchable parent directory that already exists. A pre-provisioned data
+directory also works under a traverse-only parent.
+
 ## Request correlation and shutdown
 
 Every HTTP and gRPC response includes `x-request-id`: the supplied ID or a new
@@ -85,10 +116,14 @@ detritusd \
 ```
 
 The janitor deletes expired log files and expired crash source indexes, then
-content-addressed blobs no surviving index references. If a surviving crash index is corrupt,
-the janitor logs an error with its path and still removes expired logs and
-indexes. It skips blob deletion that cycle because the index may reference live blobs.
-Blob cleanup resumes once the index is repaired, removed, or expires.
+content-addressed blobs no surviving index references. If a surviving crash
+index is corrupt, the janitor logs an error with its path and still removes
+expired logs and indexes. It skips blob deletion that cycle because the index
+may reference live blobs. Blob cleanup resumes once the index is repaired,
+removed, or expires. Corrupt crash indexes belonging to a purged source do not
+expire; repair the index and retry the purge so blob cleanup can resume. If an
+expired index is unlinked but syncing its directory fails, the janitor skips
+blob deletion until the index directories can be synced.
 
 ## Purging a source
 
@@ -107,21 +142,47 @@ for ingestion and purge), `Content-Type: application/json`, and a body such as:
 { "project": "my-app", "install_id": "11111111-1111-1111-1111-111111111111" }
 ```
 
+The server permanently fences the exact `(project, install_id)` before draining
+its log writer or deleting data. The fence survives restarts and retention
+sweeps. Later log exports return gRPC `FailedPrecondition`; crash uploads that
+have not yet been published when the fence is set return HTTP `410 Gone` with
+`x-detritus-error: source_purged`, even if they started before the purge. Do
+not roll back to a pre-fence `detritusd` release while purged producers or
+spooled logs/crashes can still replay: older binaries ignore `purged-sources/`
+markers and will re-ingest purged sources; stop affected producers and prevent
+replay before any rollback.
+
+Stop or reconfigure producers that use the fenced source. The server purge
+does not clear the SDK's local log spool: the SDK saves rejected OTLP exports
+locally and retries saved batches at startup.
+
+To clear a mistaken fence, stop the server, remove its empty
+`purged-sources/<sha256>/` directory, then restart. The digest is the lowercase
+hexadecimal SHA-256 of `<project>\0<source-id>`, where `\0` is one NUL byte.
+Removing the marker allows new writes; it does not restore deleted data.
+Preserve empty directories when backing up and restoring the data directory.
+
 Before deleting files, the server closes the source's log writer and checks
 crash references. An unreadable or unparseable index needed for that check
-returns `500` without deleting the source's files. Repair or remove the index
-before retrying. Logs-only purges skip other sources' indexes. The server
-deletes only dumps and attachments that the target source references and no
-surviving index references. Success returns `200 OK` with `logs_deleted`,
-`indexes_deleted`, `blobs_deleted`, and `bytes_freed`, all zero for unknown or
-already deleted sources. The periodic janitor can clean up orphans after an
-interrupted purge.
+returns `500` without deleting the source's files. If a storage failure occurs
+mid-deletion (returning `500` after some files or blobs were already removed),
+the fence stays in place and retention keeps any remaining crash indexes for
+recovery; fix the storage error or repair the unreadable index and retry the
+exact same `POST /v1/admin/purge-source` request. Logs-only purges skip other
+sources' indexes. Dumps and attachments referenced only by the target source
+are removed before its crash indexes. Purging a UUID also removes logs and
+crash indexes filed under older spellings of that UUID in the same project.
+
+Purge does not sweep staging files left in `tmp/` by an abrupt crash.
+
+Success returns `200 OK` with `logs_deleted`, `indexes_deleted`,
+`blobs_deleted`, and `bytes_freed`, all zero for unknown or already deleted
+sources, while leaving the source fenced.
 
 A missing or invalid bearer returns `401`. Without purge permission, the
 server returns `403` before parsing the body. With permission, an invalid
 body or path component returns `400`, an out-of-scope source `403`, and a storage
-failure `500`. Ingest rate limits don't apply. Purging doesn't block future
-uploads for that source; stop them upstream if the source must stay deleted.
+failure `500`. Ingest rate limits don't apply.
 
 Each call emits a structured `purge_source` event at `detritus::audit`: token ID
 (not the bearer), project, source ID, deletion counts, and `ok` or `error`.

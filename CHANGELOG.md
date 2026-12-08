@@ -10,7 +10,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `POST /v1/admin/purge-source` lets a scoped, purge-enabled token delete one
-  installation's logs, crash indexes, and unshared crash blobs.
+  installation's logs, crash indexes, and unshared crash blobs, and persists a
+  durable per-source write fence under `purged-sources/<sha256>/` so later log
+  exports return gRPC `FailedPrecondition` and crash uploads return HTTP
+  `410 Gone` across restarts and retention sweeps.
+- `detritusd` holds an exclusive advisory `flock` on `--data-dir` for its
+  lifetime (including in-flight blocking storage operations and graceful
+  shutdown) so two instances cannot share one storage root.
+
+### Changed
+
+- `project` must now be lowercase ASCII (uppercase or non-ASCII `project` values
+  are rejected with HTTP `400` on crash upload and purge, and gRPC
+  `InvalidArgument` on log export). Raw `source_id` strings on
+  `POST /v1/admin/purge-source` (HTTP `400`) and log export (gRPC
+  `InvalidArgument`) must be lowercase ASCII and, when parseable as a UUID, use
+  canonical lowercase hyphenated spelling (crash uploads deserialize
+  `source.install_id` as `uuid::Uuid` and normalize it to canonical lowercase
+  hyphenated form before storage validation). Startup rejects existing uppercase
+  or non-ASCII project and non-UUID source directories under `logs/` and
+  `crashes/by-source/` (legacy uppercase or unhyphenated UUID source directories
+  remain loadable so canonical purges can delete them); see
+  `docs/src/deployment/operations.md` for offline migration steps covering
+  directories, spools, producer configs, token scopes, and `[[schema]]` entries.
+- `detritus-client`'s crash shipper now quarantines (`discarded/detritus-fenced-<uuid>`)
+  and discards pending entries rejected with HTTP `410 Gone` carrying
+  `x-detritus-error: source_purged` so a permanently fenced crash does not
+  block subsequent reports in the same spool; bare `410` responses remain
+  pending and abort the scan.
 
 ### Fixed
 

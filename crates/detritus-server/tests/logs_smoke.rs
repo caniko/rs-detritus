@@ -51,7 +51,7 @@ async fn logs_smoke_writes_one_ndjson_line_per_record() {
     assert_eq!(wrong_project.code(), Code::PermissionDenied);
 
     let mut request = tonic::Request::new(ExportLogsServiceRequest {
-        resource_logs: vec![resource_logs(0, 1_000)],
+        resource_logs: vec![resource_logs(0, 500), resource_logs(500, 500)],
     });
     request.metadata_mut().insert(
         GRPC_VERSION_KEY,

@@ -55,12 +55,19 @@ impl std::fmt::Debug for TokenContext {
 
 impl TokenContext {
     pub(crate) fn permits(&self, source: &SourceKey) -> bool {
-        source
-            .project
-            .as_bytes()
-            .ct_eq(self.project.as_bytes())
-            .into()
-            && source.canonical().starts_with(&self.source_prefix)
+        self.allows_source(&source.project, &source.source_id)
+    }
+
+    pub(crate) fn allows_source(&self, project: &str, source_id: &str) -> bool {
+        let project_matches: bool = project.as_bytes().ct_eq(self.project.as_bytes()).into();
+        project_matches
+            && match self.source_prefix.strip_prefix(project) {
+                Some("") => true,
+                Some(rest) => rest
+                    .strip_prefix('/')
+                    .is_some_and(|prefix| source_id.starts_with(prefix)),
+                None => project.starts_with(&self.source_prefix),
+            }
     }
 
     fn verify(&self, presented: &str) -> bool {

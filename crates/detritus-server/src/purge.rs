@@ -1,9 +1,4 @@
-use std::{
-    collections::HashSet,
-    io,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{collections::HashSet, io, path::Path, time::Instant};
 
 use axum::{
     Extension, Json,
@@ -17,10 +12,12 @@ use tracing::Instrument;
 
 use crate::{
     auth::{TokenContext, endpoint_label, error_response},
-    janitor::{JanitorError, JanitorStats, collect_files, is_crash_index, read_index_hashes},
+    janitor::{
+        JanitorError, JanitorStats, collect_durable_index_files, is_crash_index, read_index_hashes,
+    },
     metrics::Metrics,
     server::AppState,
-    storage::SourceKey,
+    storage::{SourceKey, StoragePaths},
 };
 
 pub(crate) const PURGE_SOURCE_PATH: &str = "/v1/admin/purge-source";
@@ -83,13 +80,15 @@ pub(crate) async fn purge_source(
     tokio::spawn(
         async move {
             let _guard = guard;
-            let result = delete_source(&task_state, &task_source, &mut stats).await;
-            task_state.rate_limiter.remove_source(&task_source).await;
-            let status = if result.is_ok() {
-                StatusCode::OK
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+            let result = delete_source(&task_state, &task_token, &task_source, &mut stats).await;
+            let status = match result {
+                Ok(true) => StatusCode::OK,
+                Ok(false) => StatusCode::FORBIDDEN,
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            if status != StatusCode::FORBIDDEN {
+                task_state.rate_limiter.remove_source(&task_source).await;
+            }
             record_purge(
                 &task_state.metrics,
                 Some(&task_token),
@@ -98,11 +97,14 @@ pub(crate) async fn purge_source(
                 started,
                 &stats,
             );
-            if let Err(error) = result {
-                tracing::error!(%error, "source purge failed");
-                return error_response(status, "source purge failed");
+            match result {
+                Ok(true) => Json(stats).into_response(),
+                Ok(false) => error_response(status, "token is not permitted to purge this source"),
+                Err(error) => {
+                    tracing::error!(%error, "source purge failed");
+                    error_response(status, "source purge failed")
+                }
             }
-            Json(stats).into_response()
         }
         .in_current_span(),
     )
@@ -124,58 +126,88 @@ pub(crate) async fn purge_source(
 
 async fn delete_source(
     state: &AppState,
+    token: &TokenContext,
     source: &SourceKey,
     stats: &mut JanitorStats,
-) -> Result<(), JanitorError> {
+) -> Result<bool, JanitorError> {
+    let storage = &state.storage;
+    let logs_root = storage.data_dir().join("logs");
+    storage.require_dir(&logs_root).await?;
+    storage.require_dir(&storage.indexes_dir()).await?;
+    storage
+        .require_dir(&storage.data_dir().join("crashes/by-hash"))
+        .await?;
+    let canonical_indexes = storage.source_indexes_dir(source);
+    let canonical_logs = storage.source_logs_dir(source);
+    let index_dirs = storage.matching_source_dirs(&canonical_indexes).await?;
+    let log_dirs = storage.matching_source_dirs(&canonical_logs).await?;
+    if index_dirs.iter().chain(&log_dirs).any(|dir| {
+        !dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| token.allows_source(&source.project, name))
+    }) {
+        return Ok(false);
+    }
+    storage
+        .mark_source_purged(&source.project, &source.source_id)
+        .await?;
     state.writers.close_source(source).await;
     state.metrics.remove_writer_queue_depth(&source.canonical());
-    let storage = &state.storage;
-    let indexes_dir = storage.source_indexes_dir(source);
-    let indexes = collect_files(storage, &indexes_dir, None).await?;
     let mut candidates = HashSet::new();
-    for index in indexes.iter().filter(|file| is_crash_index(file)) {
-        candidates.extend(read_index_hashes(index).await?);
+    let mut indexes = Vec::new();
+    for dir in &index_dirs {
+        let files = storage.flat_files(dir).await?;
+        for index in files.iter().filter(|file| is_crash_index(file)) {
+            candidates.extend(read_index_hashes(index).await?);
+        }
+        indexes.push(files);
     }
     if !candidates.is_empty() {
-        let survivors = collect_files(storage, &storage.indexes_dir(), Some(&indexes_dir)).await?;
+        let survivors = collect_durable_index_files(storage, &index_dirs).await?;
         for index in survivors.iter().filter(|file| is_crash_index(file)) {
             for hash in read_index_hashes(index).await? {
                 candidates.remove(&hash);
             }
         }
     }
-    let logs_dir = storage.source_logs_dir(source);
-    let logs = collect_files(storage, &logs_dir, None).await?;
-    let log_bytes = tree_bytes(&logs).await?;
-    let index_bytes = tree_bytes(&indexes).await?;
-    let mut blobs = Vec::new();
+    // The writer may have created the canonical directory while draining.
+    // Probe it after removing the discovered paths so a case-insensitive
+    // alias is not counted twice.
+    storage.require_dir(&logs_root).await?;
+    let missing_canonical = !log_dirs.contains(&canonical_logs);
+    for (dir, check_exists) in log_dirs
+        .iter()
+        .map(|dir| (dir, false))
+        .chain(missing_canonical.then_some((&canonical_logs, true)))
+    {
+        if check_exists && !storage.contains_dir(dir).await? {
+            continue;
+        }
+        let logs = storage.flat_files(dir).await?;
+        storage
+            .remove_source_dir(dir, logs, &mut stats.logs_deleted, &mut stats.bytes_freed)
+            .await?;
+    }
+    sync_source_parent(storage, &canonical_logs).await?;
+
+    // Keep the indexes until the blob unlinks are durable. A retry needs
+    // their hashes even if some of the blobs have already been removed.
+    let mut shards = HashSet::new();
     for hash in candidates {
         let path = storage.blob_path(&hash);
         let shard = path.parent().expect("blob path includes its shard");
         if !storage.contains_dir(shard).await? {
             continue;
         }
-        match fs::symlink_metadata(&path).await {
-            Ok(meta) if meta.is_file() => blobs.push((path, meta.len())),
+        let len = match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() => meta.len(),
             Ok(_) => {
                 return Err(io::Error::other(format!("invalid blob: {}", path.display())).into());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
-        }
-    }
-
-    // Finish all reads before any deletion so a failed scan can be retried.
-    if remove_source_dir(&logs_dir).await? {
-        stats.logs_deleted = logs.len() as u64;
-        stats.bytes_freed += log_bytes;
-    }
-    if remove_source_dir(&indexes_dir).await? {
-        stats.indexes_deleted = indexes.len() as u64;
-        stats.bytes_freed += index_bytes;
-    }
-    for (path, len) in blobs {
-        match fs::remove_file(path).await {
+        };
+        match storage.remove_file(&path).await {
             Ok(()) => {
                 stats.blobs_deleted += 1;
                 stats.bytes_freed += len;
@@ -183,24 +215,33 @@ async fn delete_source(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        shards.insert(shard.to_path_buf());
+    }
+    for shard in shards {
+        storage.sync_dir(&shard).await?;
+    }
+    for (dir, files) in index_dirs.iter().zip(indexes) {
+        storage
+            .remove_source_dir(
+                dir,
+                files,
+                &mut stats.indexes_deleted,
+                &mut stats.bytes_freed,
+            )
+            .await?;
+    }
+    sync_source_parent(storage, &canonical_indexes).await?;
+    Ok(true)
+}
+
+async fn sync_source_parent(storage: &StoragePaths, path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .expect("source directory includes its project");
+    if storage.contains_dir(parent).await? {
+        storage.sync_dir(parent).await?;
     }
     Ok(())
-}
-
-async fn tree_bytes(files: &[PathBuf]) -> io::Result<u64> {
-    let mut bytes = 0;
-    for file in files {
-        bytes += fs::metadata(file).await?.len();
-    }
-    Ok(bytes)
-}
-
-async fn remove_source_dir(path: &Path) -> io::Result<bool> {
-    match fs::remove_dir_all(path).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 pub(crate) fn record_purge(

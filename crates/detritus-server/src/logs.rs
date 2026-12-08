@@ -1,4 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    sync::Arc,
+};
 
 use chrono::{NaiveDate, Utc};
 use detritus_protocol::{
@@ -13,8 +20,6 @@ use detritus_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    fs::{File, OpenOptions},
-    io::AsyncWriteExt,
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
@@ -25,7 +30,7 @@ use crate::{
     metrics::Metrics,
     rate_limit::RateLimiter,
     schemas::{SchemaError, SchemaKind, SchemaRegistry},
-    storage::{SourceKey, StorageError, StoragePaths},
+    storage::{FenceState, SourceKey, StorageError, StoragePaths, check_storage_file},
 };
 
 const WRITER_CHANNEL_CAPACITY: usize = 10_000;
@@ -125,6 +130,7 @@ impl LogsHandler {
             }
         }
 
+        let mut batch = Vec::with_capacity(resource_logs_batch.len());
         for resource_logs in resource_logs_batch {
             let source = source_from_resource_logs(&resource_logs)?;
             if !token.permits(&source) {
@@ -132,12 +138,28 @@ impl LogsHandler {
                     "token is not permitted to write this source",
                 ));
             }
-            // Don't reopen a writer while purge is draining and deleting it.
-            let _guard = self.maintenance.lock().await;
+            batch.push((source, resource_logs));
+        }
+
+        let mut checked_sources = Vec::with_capacity(batch.len());
+        let mut seen_sources = HashSet::with_capacity(batch.len());
+        for (source, _) in &batch {
+            if seen_sources.insert(source) {
+                checked_sources.push(source);
+            }
+        }
+        self.check_purge_fences(&checked_sources).await?;
+        for (source, _) in &batch {
             self.rate_limiter
-                .check_logs(&token, &source)
+                .check_logs(&token, source)
                 .await
                 .map_err(|_| Status::resource_exhausted("log rate limit exceeded"))?;
+        }
+
+        // A purge may have marked a source while this batch waited for the lock.
+        let _guard = self.maintenance.lock().await;
+        self.check_purge_fences(&checked_sources).await?;
+        for (source, resource_logs) in batch {
             let sender = self.writers.sender_for(source.clone()).await?;
             for scope_logs in resource_logs.scope_logs {
                 for record in scope_logs.log_records {
@@ -156,6 +178,36 @@ impl LogsHandler {
             partial_success: None,
         }))
     }
+
+    async fn check_purge_fences(&self, sources: &[&SourceKey]) -> Result<(), Status> {
+        let mut pending = false;
+        let mut lookup_failed = false;
+        for source in sources {
+            match self
+                .writers
+                .storage
+                .fence_state(&source.project, &source.source_id)
+                .await
+            {
+                Ok(FenceState::None) => {}
+                Ok(FenceState::Pending) => pending = true,
+                Ok(FenceState::Committed) => {
+                    return Err(Status::failed_precondition("source has been purged"));
+                }
+                Err(error) => {
+                    tracing::error!(%error, ?source, "failed to check source purge fence");
+                    lookup_failed = true;
+                }
+            }
+        }
+        if pending {
+            Err(Status::unavailable("source purge fence is not yet durable"))
+        } else if lookup_failed {
+            Err(Status::internal("failed to check source purge fence"))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn grpc_status_label(code: tonic::Code) -> &'static str {
@@ -166,6 +218,7 @@ fn grpc_status_label(code: tonic::Code) -> &'static str {
         tonic::Code::ResourceExhausted => "429",
         tonic::Code::InvalidArgument => "400",
         tonic::Code::FailedPrecondition => "412",
+        tonic::Code::Unavailable => "503",
         _ => "500",
     }
 }
@@ -265,7 +318,7 @@ async fn writer_loop(
     while let Some(line) = receiver.recv().await {
         let today = Utc::now().date_naive();
         if current_date != Some(today) {
-            if let Err(error) = flush_file(file.take()).await {
+            if let Err(error) = flush_file(&storage, file.take()).await {
                 tracing::error!(%error, ?source, "failed to flush log file before rotation");
             }
             match open_log_file(&storage, &source, today).await {
@@ -280,11 +333,15 @@ async fn writer_loop(
             }
         }
 
-        if let Some(opened) = file.as_mut() {
+        if let Some(opened) = &file {
             match serde_json::to_vec(&line) {
                 Ok(mut encoded) => {
                     encoded.push(b'\n');
-                    if let Err(error) = opened.write_all(&encoded).await {
+                    let opened = opened.clone();
+                    if let Err(error) = storage
+                        .run_blocking(move || (&*opened).write_all(&encoded))
+                        .await
+                    {
                         tracing::error!(%error, ?source, "failed to append log record");
                     }
                 }
@@ -293,7 +350,7 @@ async fn writer_loop(
         }
     }
 
-    if let Err(error) = flush_file(file).await {
+    if let Err(error) = flush_file(&storage, file).await {
         tracing::error!(%error, ?source, "failed to flush log file during shutdown");
     }
 }
@@ -302,22 +359,33 @@ async fn open_log_file(
     storage: &StoragePaths,
     source: &SourceKey,
     date: NaiveDate,
-) -> Result<File, StorageError> {
+) -> Result<Arc<File>, StorageError> {
     let path = storage.log_file(source, date);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    Ok(OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let root = storage.data_dir().join("logs");
+    let paths = storage.clone();
+    Ok(storage
+        .run_blocking(move || {
+            let parent = path
+                .parent()
+                .expect("log file includes its source directory");
+            let device = paths.ensure_safe_dir(&root, parent)?;
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            // Opening a FIFO must not block before we can check the file type.
+            #[cfg(unix)]
+            options.custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
+            let file = options.open(&path)?;
+            check_storage_file(&file.metadata()?, &device, &path)?;
+            Ok(Arc::new(file))
+        })
         .await?)
 }
 
-async fn flush_file(file: Option<File>) -> std::io::Result<()> {
-    if let Some(mut opened) = file {
-        opened.flush().await?;
-        opened.sync_all().await?;
+async fn flush_file(storage: &StoragePaths, file: Option<Arc<File>>) -> io::Result<()> {
+    if let Some(opened) = file {
+        storage.run_blocking(move || opened.sync_all()).await?;
     }
     Ok(())
 }
